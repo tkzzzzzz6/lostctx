@@ -68,6 +68,7 @@ executors:
     enable_prefix_caching: true
     serving_host: cloud_rtx5090_32g
     serve_script: infra/rtx5090_vllm_32b.sh
+    rtx4080_serve_script: infra/rtx4080_vllm_32b.sh
     fallback_serve_script: infra/a100_vllm_32b.sh
     decoding:
       # Model card explicitly warns against greedy decoding for Qwen3
@@ -78,7 +79,7 @@ executors:
       seed: 42
       enable_thinking: false
     pricing_key: null
-    notes: "Self-hosted on cloud AutoDL RTX 5090 32G (Blackwell sm_120) via infra/rtx5090_vllm_32b.sh (A100 fallback: infra/a100_vllm_32b.sh); fixed-seed sampling with thinking disabled."
+    notes: "Self-hosted on cloud RTX 5090 32G (sm_120) via infra/rtx5090_vllm_32b.sh or RTX 4080 32G (sm_89) via infra/rtx4080_vllm_32b.sh (A100 fallback: infra/a100_vllm_32b.sh); fixed-seed sampling with thinking disabled."
 
 write_backbones:
   gpt-6-luna:
@@ -102,6 +103,7 @@ write_backbones:
     enable_prefix_caching: true
     serving_host: cloud_rtx5090_32g
     serve_script: infra/rtx5090_vllm_14b_fp8.sh
+    rtx4080_serve_script: infra/rtx4080_vllm_14b_fp8.sh
     fallback_hf_repo: Qwen/Qwen3-14B
     fallback_dtype: bfloat16
     fallback_serve_script: infra/a100_vllm_14b.sh
@@ -114,7 +116,7 @@ write_backbones:
       seed: 42
       enable_thinking: false
     pricing_key: null
-    notes: "Self-hosted native Blackwell FP8 on cloud AutoDL RTX 5090 32G via infra/rtx5090_vllm_14b_fp8.sh (A100 BF16 fallback: Qwen/Qwen3-14B via infra/a100_vllm_14b.sh); drop Graphiti cell if JSON failure rate > 10%."
+    notes: "Self-hosted FP8 on cloud RTX 5090 32G (sm_120) via infra/rtx5090_vllm_14b_fp8.sh or RTX 4080 32G (sm_89) via infra/rtx4080_vllm_14b_fp8.sh (A100 BF16 fallback: Qwen/Qwen3-14B via infra/a100_vllm_14b.sh); drop Graphiti cell if JSON failure rate > 10%."
 
 judges:
   primary:

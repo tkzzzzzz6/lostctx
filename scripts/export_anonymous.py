@@ -35,6 +35,7 @@ EXCLUDED_REL_PREFIXES: tuple[str, ...] = (
     "data/raw",
     "data/corpora",
     "raw_corpora",
+    "infra/local",
 )
 
 PRIVATE_FILENAMES: frozenset[str] = frozenset(
@@ -42,6 +43,13 @@ PRIVATE_FILENAMES: frozenset[str] = frozenset(
         "AGENTS.local.md",
         ".env",
     }
+)
+
+PRIVATE_LOCAL_SCRIPT_SUFFIXES: tuple[str, ...] = (
+    ".local.sh",
+    ".local.ps1",
+    ".local.bat",
+    ".local.cmd",
 )
 
 PRIVATE_EXTENSIONS: frozenset[str] = frozenset(
@@ -64,6 +72,8 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
         ".jsonl",
         ".sh",
         ".ps1",
+        ".bat",
+        ".cmd",
         ".html",
         ".css",
         ".js",
@@ -117,6 +127,8 @@ def _is_private_file(rel_posix: str, name: str) -> bool:
     if name in PRIVATE_FILENAMES:
         return True
     if name.startswith(".env.") and name != ".env.example":
+        return True
+    if name.lower().endswith(PRIVATE_LOCAL_SCRIPT_SUFFIXES):
         return True
     if Path(name).suffix.lower() in PRIVATE_EXTENSIONS:
         return True

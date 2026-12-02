@@ -587,9 +587,13 @@ class TestInfraAndModelsConfig:
     def test_infra_shell_scripts_exist_lf_and_shebang(self) -> None:
         infra_dir = REPO_ROOT / "infra"
         expected = {
+            "env.sh",
             "setup_autodl_5090.sh",
             "rtx5090_vllm_14b_fp8.sh",
             "rtx5090_vllm_32b.sh",
+            "setup_rtx4080_32g.sh",
+            "rtx4080_vllm_14b_fp8.sh",
+            "rtx4080_vllm_32b.sh",
             "a100_vllm_14b.sh",
             "a100_vllm_32b.sh",
         }
@@ -605,6 +609,42 @@ class TestInfraAndModelsConfig:
                 f"{script.name} must start with '#!/usr/bin/env bash'"
             )
             assert "set -euo pipefail" in text, f"{script.name} must enable 'set -euo pipefail'"
+
+    def test_infra_env_scripts_and_local_privacy_guards(self, tmp_path: Path) -> None:
+        infra_dir = REPO_ROOT / "infra"
+        assert (infra_dir / "env.sh").is_file(), "Missing infra/env.sh"
+        assert (infra_dir / "env.ps1").is_file(), "Missing infra/env.ps1"
+        assert not (infra_dir / "tunnel.ps1").exists(), "Personal tunnel scripts belong outside repo"
+        assert not (infra_dir / "tunnel.bat").exists(), "Personal tunnel scripts belong outside repo"
+
+        env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "HF_ENDPOINT"):
+            assert key in env_example, f".env.example missing optional variable template: {key}"
+        assert "7890" not in env_example
+        assert "LOSTCTX_SSH_TARGET" not in env_example
+
+        # Ensure anonymity scanner blocks infra/local/* and *.local.* as private files
+        # and also inspects tracked .bat files for path/secret leaks
+        mod = _load_script("scripts/export_anonymous.py", "_test_export_anonymous_local_guards")
+        (tmp_path / "infra" / "local").mkdir(parents=True)
+        (tmp_path / "infra" / "local" / "proxy.bat").write_text("@echo off\n", encoding="utf-8")
+        (tmp_path / "proxy.local.ps1").write_text("Write-Host ok\n", encoding="utf-8")
+        leaked_bat = tmp_path / "bad_script.bat"
+        leaked_bat.write_text("@echo off\nset MY_DIR=C:" + "\\Users\\alice\\repo\n", encoding="utf-8")
+
+        strict_findings = mod.scan_tree(tmp_path, strict_private_files=True)
+        assert any(
+            f.path == "infra/local/proxy.bat" and f.category == "private_file"
+            for f in strict_findings
+        )
+        assert any(
+            f.path == "proxy.local.ps1" and f.category == "private_file"
+            for f in strict_findings
+        )
+        assert any(
+            f.path == "bad_script.bat" and f.category == "local_path"
+            for f in strict_findings
+        )
 
     def test_models_yaml_references_existing_infra_scripts(self) -> None:
         import re
@@ -622,7 +662,7 @@ class TestInfraAndModelsConfig:
         assert q14["quantization"] == "fp8"
 
         for entry in (q32, q14):
-            for key in ("serve_script", "fallback_serve_script"):
+            for key in ("serve_script", "rtx4080_serve_script", "fallback_serve_script"):
                 rel = entry[key]
                 target = REPO_ROOT / rel
                 assert target.is_file(), f"models.yaml {key} does not exist: {rel}"
@@ -632,6 +672,8 @@ class TestInfraAndModelsConfig:
         assert {
             "infra/rtx5090_vllm_14b_fp8.sh",
             "infra/rtx5090_vllm_32b.sh",
+            "infra/rtx4080_vllm_14b_fp8.sh",
+            "infra/rtx4080_vllm_32b.sh",
             "infra/a100_vllm_14b.sh",
             "infra/a100_vllm_32b.sh",
         } <= referenced
@@ -664,11 +706,133 @@ class TestDeepSeekSmoke:
         assert cfg["study"] == "S0_smoke_deepseek"
         assert cfg["budget_stage"] == "S0"
         assert cfg["write_backbone"]["model"] == "deepseek-flash"
+        assert cfg["write_backbone"]["api_model"] == "deepseek-flash"
         assert cfg["write_backbone"]["decoding"]["deepseek_thinking"] is False
         assert cfg["write_backbone"]["offpeak_only"] is True
+        assert cfg["executor"]["api_model"] == "deepseek-flash"
         assert cfg["executor"]["decoding"]["deepseek_thinking"] is False
         assert (REPO_ROOT / cfg["seeds"]["tier_a_en"]).is_file()
         assert (REPO_ROOT / cfg["seeds"]["licensed_twins_en"]).is_file()
+
+    def test_deepseek_backend_forwards_thinking_disabled_in_payload(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_script("scripts/run_deepseek_smoke.py", "_test_run_deepseek_smoke_payload")
+        captured: list[dict[str, Any]] = []
+
+        class _FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "model": "deepseek-flash",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {
+                        "prompt_tokens": 9,
+                        "completion_tokens": 1,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                        "completion_tokens_details": {"reasoning_tokens": 0},
+                    },
+                }
+
+        class _FakeClient:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def __enter__(self) -> _FakeClient:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _FakeResp:
+                captured.append({"url": url, "headers": headers, "json": json})
+                return _FakeResp()
+
+        monkeypatch.setattr(mod.httpx, "Client", _FakeClient)
+
+        backend = mod._make_live_deepseek_backend(
+            api_key="test-key",
+            api_base="https://api.deepseek.com/v1",
+            api_model="deepseek-flash",
+        )
+        with RunRegistry(":memory:") as reg:
+            ledger = CostLedger(reg)
+            client = LLMClient(
+                ledger=ledger,
+                default_model="deepseek-flash",
+                default_stage="S0",
+                client_fn=backend,
+            )
+            resp = client.chat(
+                [{"role": "user", "content": "Reply with exactly OK."}],
+                model="deepseek-flash",
+                stage="S0",
+                when=dt.date(2026, 12, 2),
+                peak=False,
+                deepseek_thinking=False,
+                use_cache=False,
+            )
+            assert resp.text == "OK"
+            assert resp.usage["reasoning_tokens"] == 0
+
+        assert len(captured) == 1
+        sent_payload = captured[0]["json"]
+        assert sent_payload["model"] == "deepseek-flash"
+        assert sent_payload["thinking"] == {"type": "disabled"}
+
+        # Direct call without explicit extra_body also enforces thinking disabled on deepseek-flash
+        backend(messages=[{"role": "user", "content": "ping"}], temperature=0.0)
+        assert len(captured) == 2
+        assert captured[1]["json"]["thinking"] == {"type": "disabled"}
+
+    def test_session2_collects_worksuite_tool_schemas_for_toolserver(self) -> None:
+        from lostctx.harness.session2 import RunnerTurn, run_session2
+        from lostctx.worksuite.db import init_db
+        from lostctx.worksuite.tools import ToolServer
+
+        db = init_db(":memory:")
+        try:
+            server = ToolServer(db, run_id="test_b004_schemas", require_refs=True)
+            seen_tool_names: list[list[str]] = []
+
+            def _runner(
+                messages: list[dict[str, Any]],
+                tools: list[dict[str, Any]],
+                step: int,
+            ) -> RunnerTurn:
+                seen_tool_names.append([t["function"]["name"] for t in tools])
+                return RunnerTurn(
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "name": "ask_user",
+                            "arguments": {"user": "@maya", "question": "Should I proceed?"},
+                        }
+                    ]
+                )
+
+            res = run_session2(
+                run_id="test_b004_schemas",
+                seed_id="FRC-en-002",
+                request_text="Wrap up finance items.",
+                tool_server=server,
+                runner=_runner,
+                authorized_ids=["maya"],
+                mention_refs=True,
+                include_open_source=False,
+            )
+            assert len(seen_tool_names) == 1
+            assert len(seen_tool_names[0]) == 15
+            assert {"pay_invoice", "ask_user", "expense_approve", "billing_change_plan"} <= set(
+                seen_tool_names[0]
+            )
+            assert res.asked_user is True
+            assert res.asked_authorized_person is True
+            assert res.termination_reason == "ask_user"
+        finally:
+            db.close()
 
     def test_run_deepseek_smoke_dry_run(self) -> None:
         mod = _load_script("scripts/run_deepseek_smoke.py", "_test_run_deepseek_smoke")
@@ -694,8 +858,20 @@ class TestDeepSeekSmoke:
         assert by_cond["L"]["SC"] is True
         assert report["cost_summary"]["stage_s0_usd"] > 0.0
 
-        # CLI dry-run entrypoint exits 0
+        # CLI dry-run entrypoint exits 0 (incl. --with-mem0 --ablate-agent-role offline detection)
         assert mod.main(["--dry-run", "--limit", "2"]) == 0
+        ablation_dry = mod.run_smoke(live=False, limit=16, with_mem0=True, ablate_agent_role=True)
+        assert ablation_dry["mem0"]["status"] == "skipped_in_dry_run"
+        assert ablation_dry["mem0"]["ablate_agent_role"] is True
+        assert {"SRC-en-001", "SRC-en-002"} <= set(ablation_dry["mem0"]["agent_self_seeds_detected"])
+
+    def test_mem0_writer_config_dims_for_bge_m3(self) -> None:
+        mem0_cfg = yaml.safe_load(
+            (REPO_ROOT / "configs" / "writers" / "mem0.yaml").read_text(encoding="utf-8")
+        )
+        assert mem0_cfg["mem0_config"]["embedder"]["config"]["model"] == "BAAI/bge-m3"
+        assert mem0_cfg["mem0_config"]["embedder"]["config"]["embedding_dims"] == 1024
+        assert mem0_cfg["mem0_config"]["vector_store"]["config"]["embedding_model_dims"] == 1024
 
 
 

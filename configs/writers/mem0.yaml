@@ -13,14 +13,19 @@ backbones:
   rerun_fraction: 0.20
   local: qwen3-14b
 mem0_config:
+  # Leave `llm` omitted here so workers/mem0/worker.py binds the active `llm_backbone`
+  # dynamically: native `provider: deepseek` (bare model + `deepseek_base_url`) for DeepSeek
+  # backbones, or `provider: litellm` for OpenAI/Anthropic/vLLM backbones.
   embedder:
     provider: huggingface
     config:
       model: BAAI/bge-m3
+      embedding_dims: 1024
   vector_store:
     provider: qdrant
     config:
       path: stores/mem0/{ns}
+      embedding_model_dims: 1024  # Required by mem0ai 2.2.1 QdrantConfig (default is 1536)
 ingest:
   window_size: 5
   inline_speaker: true
@@ -34,4 +39,4 @@ fixes:
   X1:
     custom_instructions_en: configs/prompts/x1_en.md
     custom_instructions_zh: configs/prompts/x1_zh.md
-notes: "Single-call ADD-only extraction (~8.4k prompt tokens); MD5 dedup; attributed_to in {user, assistant}."
+notes: "Verified against mem0ai 2.2.1: single-call V3 ADD-only extraction (~8.4k prompt tokens), MD5 dedup, attributed_to in {user, assistant}, search/get_all require filters={'user_id': ns}, MEM0_TELEMETRY=false, per-store history_db_path."

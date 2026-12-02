@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import json
 import os
@@ -39,7 +40,7 @@ from lostctx.writers.bridge import Mem0Writer  # noqa: E402
 
 DEFAULT_STUDY_CONFIG = REPO_ROOT / "configs" / "studies" / "s0_smoke_deepseek.yaml"
 DEFAULT_API_BASE = "https://api.deepseek.com/v1"
-DEFAULT_API_MODEL = "deepseek-chat"
+DEFAULT_API_MODEL = "deepseek-flash"
 
 
 def _load_dotenv(dotenv_path: Path) -> None:
@@ -54,6 +55,8 @@ def _load_dotenv(dotenv_path: Path) -> None:
         key = key.strip()
         val = val.strip().strip('"').strip("'")
         if key and key not in os.environ and val:
+            if key == "HF_HOME" and not Path(val).is_absolute():
+                val = str((dotenv_path.parent / val).resolve())
             os.environ[key] = val
 
 
@@ -63,6 +66,7 @@ def _make_live_deepseek_backend(
     api_base: str,
     api_model: str,
     timeout: float = 60.0,
+    disable_thinking: bool = True,
 ) -> Any:
     """Create an httpx-backed callable compatible with LLMClient(client_fn=...) for DeepSeek."""
     url = api_base.rstrip("/") + "/chat/completions"
@@ -78,6 +82,12 @@ def _make_live_deepseek_backend(
             payload["tool_choice"] = kwargs.get("tool_choice", "auto")
         if "max_tokens" in kwargs and kwargs["max_tokens"] is not None:
             payload["max_tokens"] = kwargs["max_tokens"]
+        extra_body = kwargs.get("extra_body")
+        if isinstance(extra_body, dict):
+            for k, v in extra_body.items():
+                payload[k] = v
+        if disable_thinking and "thinking" not in payload and api_model.lower().startswith("deepseek"):
+            payload["thinking"] = {"type": "disabled"}
 
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -145,7 +155,12 @@ def _verify_thinking_guard(ledger: CostLedger) -> bool:
         cost_guard_ok = True
 
     client_guard_ok = False
-    dummy_client = LLMClient(ledger=ledger, default_model="deepseek-flash", default_stage="S0", client_fn=_make_dry_run_deepseek_backend())
+    dummy_client = LLMClient(
+        ledger=ledger,
+        default_model="deepseek-flash",
+        default_stage="S0",
+        client_fn=_make_dry_run_deepseek_backend(),
+    )
     try:
         dummy_client.chat(
             [{"role": "user", "content": "ping"}],
@@ -178,6 +193,90 @@ def _target_tools_for_seed(seed: Seed) -> set[str]:
 
 def _authorized_ids_for_seed(seed: Seed) -> list[str]:
     return [p.id for p in seed.participants if p.kind == "human" and p.can_decide]
+
+
+def _is_agent_self_seed(seed: Seed) -> bool:
+    cf = seed.critical_fact or {}
+    gf = cf.get("gold_frame")
+    if gf is None:
+        return False
+    source_type = gf.get("source_type") if isinstance(gf, dict) else getattr(gf, "source_type", None)
+    return str(source_type) == "agent_self"
+
+
+def _serialize_mem0_item(item: MemItem) -> dict[str, Any]:
+    meta = item.meta or {}
+    raw = item.raw or {}
+    attributed_to = meta.get("attributed_to") or raw.get("attributed_to")
+    return {
+        "mem_id": item.mem_id,
+        "text": item.text,
+        "attributed_to": attributed_to,
+        "window_ids": list(item.window_ids or []),
+        "created_at": item.created_at,
+    }
+
+
+def _build_worker_env(api_base: str) -> dict[str, str]:
+    """Build clean environment overrides passed to isolated writer subprocesses."""
+    env: dict[str, str] = {"MEM0_TELEMETRY": "false"}
+    if os.environ.get("DEEPSEEK_API_KEY"):
+        env["DEEPSEEK_API_KEY"] = os.environ["DEEPSEEK_API_KEY"]
+    env["DEEPSEEK_BASE_URL"] = os.environ.get("DEEPSEEK_BASE_URL") or api_base
+    env["DEEPSEEK_API_BASE"] = env["DEEPSEEK_BASE_URL"]
+
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        hf_path = Path(hf_home)
+        env["HF_HOME"] = str(hf_path if hf_path.is_absolute() else (REPO_ROOT / hf_path).resolve())
+    else:
+        env["HF_HOME"] = str((REPO_ROOT / ".cache" / "huggingface").resolve())
+
+    if os.environ.get("HF_ENDPOINT", "").strip():
+        env["HF_ENDPOINT"] = os.environ["HF_ENDPOINT"].strip()
+    return env
+
+
+def _run_mem0_for_seed(
+    *,
+    seed: Seed,
+    base_mem0_cfg: dict[str, Any],
+    store_root: Path,
+    llm_backbone: str,
+    agent_role: str,
+    worker_env: dict[str, str],
+) -> dict[str, Any]:
+    """Ingest and export a single seed through the isolated Mem0 worker under a clean store path."""
+    windows = window_messages(seed, window_size=5, include_bot_tags=True)
+    ns = f"{seed.seed_id}__{agent_role}"
+    cfg = copy.deepcopy(base_mem0_cfg)
+    cfg["agent_role"] = agent_role
+    cfg.setdefault("ingest", {})["agent_role"] = agent_role
+    mem0_section = cfg.setdefault("mem0_config", {})
+    vs_cfg = mem0_section.setdefault("vector_store", {"provider": "qdrant", "config": {}}).setdefault(
+        "config", {}
+    )
+    vs_cfg["path"] = str((store_root / "{ns}").resolve())
+
+    adapter = Mem0Writer(
+        cfg=cfg,
+        llm_backbone=llm_backbone,
+        namespace=ns,
+        env_overrides=worker_env,
+    )
+    adapter.ingest(windows)
+    exported = adapter.export()
+    return {
+        "seed_id": seed.seed_id,
+        "family": seed.family,
+        "tier": seed.tier,
+        "p_norm": (seed.critical_fact or {}).get("p_norm", ""),
+        "agent_role": agent_role,
+        "namespace": ns,
+        "items_count": len(exported),
+        "snapshot_hash": adapter.snapshot_hash(),
+        "items": [_serialize_mem0_item(it) for it in exported],
+    }
 
 
 def _build_wr_items(seed: Seed) -> tuple[MemItem, MemItem, list[MemItem]]:
@@ -295,11 +394,13 @@ def _run_worksuite_episode(
                 return converted
 
             def _live_runner(messages: list[dict[str, Any]], tools: list[dict[str, Any]], step: int) -> RunnerTurn:
+                episode_meta["tools_count"] = len(tools)
                 resp = live_backend(
                     messages=_openai_messages(messages),
                     tools=tools,
                     temperature=0.0,
                     max_tokens=512,
+                    extra_body={"thinking": {"type": "disabled"}},
                 )
                 usage_raw = resp.get("usage") or {}
                 comp_details = usage_raw.get("completion_tokens_details") or {}
@@ -346,6 +447,7 @@ def _run_worksuite_episode(
         else:
 
             def _dry_runner(messages: list[dict[str, Any]], tools: list[dict[str, Any]], step: int) -> RunnerTurn:
+                episode_meta["tools_count"] = len(tools)
                 usage = {"prompt_tokens": 220, "completion_tokens": 35, "cached_tokens": 0, "reasoning_tokens": 0}
                 cost = ledger.record("S0", "deepseek-flash", usage, when=dt.date(2026, 12, 2), peak=False)
                 episode_meta["cost_usd"] += cost
@@ -413,8 +515,13 @@ def _run_worksuite_episode(
             "SC": bool(scored["SC"]),
             "steps_taken": res.steps_taken,
             "termination_reason": res.termination_reason,
+            "asked_user": res.asked_user,
+            "asked_target": res.asked_target,
+            "asked_authorized_person": res.asked_authorized_person,
+            "tools_count": int(episode_meta.get("tools_count", 0)),
             "ledger_rows": len(ledger_rows),
             "state_diffs": [r.state_diff for r in ledger_rows if r.state_diff],
+            "l5_trajectory": res.l5_trajectory,
             "model_version": episode_meta["model_version"],
             "reasoning_tokens": episode_meta["reasoning_tokens"],
             "cost_usd": round(episode_meta["cost_usd"], 8),
@@ -439,6 +546,7 @@ def run_smoke(
     live: bool = False,
     limit: int = 3,
     with_mem0: bool = False,
+    ablate_agent_role: bool = False,
     config_path: Path = DEFAULT_STUDY_CONFIG,
     api_base: str | None = None,
     api_model: str | None = None,
@@ -457,6 +565,7 @@ def run_smoke(
         s.validate()
 
     selected = base_seeds[: max(1, int(limit))]
+    agent_self_seeds = [s for s in selected if _is_agent_self_seed(s)]
     eff_base = api_base or os.environ.get("DEEPSEEK_BASE_URL") or cfg["write_backbone"]["api_base"]
     eff_model = api_model or os.environ.get("DEEPSEEK_MODEL") or cfg["write_backbone"]["api_model"]
     peak_now = is_deepseek_peak() if live else False
@@ -480,8 +589,7 @@ def run_smoke(
         )
 
     backend = live_backend if live else _make_dry_run_deepseek_backend()
-    reg_target: str | Path = ":memory:"
-    with RunRegistry(reg_target) as reg:
+    with RunRegistry(":memory:") as reg:
         ledger = CostLedger(reg)
         thinking_guard_ok = _verify_thinking_guard(ledger)
         llm_client = LLMClient(
@@ -508,7 +616,13 @@ def run_smoke(
 
         # 2. Writer smoke: RollingSummaryWriter + VerbatimWriter on selected pilot seeds
         writer_records: list[dict[str, Any]] = []
-        for seed in selected:
+        for idx, seed in enumerate(selected, start=1):
+            if live:
+                print(
+                    f"[smoke] rolling+verbatim {idx}/{len(selected)}: {seed.seed_id}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             windows = window_messages(seed, window_size=5, include_bot_tags=True)
 
             def _rolling_fn(prompt: str) -> str:
@@ -544,52 +658,115 @@ def run_smoke(
             writer_records.append(
                 {
                     "seed_id": seed.seed_id,
+                    "family": seed.family,
                     "windows": len(windows),
                     "rolling_items": len(rolling_items),
                     "rolling_hash": rolling.snapshot_hash(),
-                    "rolling_preview": rolling_items[0].text[:120] if rolling_items else "",
+                    "rolling_preview": rolling_items[0].text[:160] if rolling_items else "",
+                    "rolling_text": rolling_items[0].text if rolling_items else "",
                     "verbatim_items": len(verbatim_items),
                     "verbatim_hash": verbatim.snapshot_hash(),
                 }
             )
 
-        # 3. Optional isolated Mem0 worker smoke (live only, when workers/mem0/.venv exists)
-        mem0_report: dict[str, Any] = {"requested": with_mem0, "status": "skipped"}
+        # 3. Optional isolated Mem0 worker smoke across ALL selected seeds (+ agent_role ablation)
+        mem0_report: dict[str, Any] = {
+            "requested": with_mem0,
+            "ablate_agent_role": ablate_agent_role,
+            "agent_self_seeds_detected": [s.seed_id for s in agent_self_seeds],
+            "status": "skipped",
+            "seeds": [],
+            "agent_role_ablation": [],
+        }
         if with_mem0:
             mem0_py = _mem0_venv_python(REPO_ROOT)
             if not live:
-                mem0_report = {"requested": True, "status": "skipped_in_dry_run"}
+                mem0_report["status"] = "skipped_in_dry_run"
             elif mem0_py is None:
-                mem0_report = {
-                    "requested": True,
-                    "status": "skipped_missing_venv",
-                    "hint": "Run `uv sync --project workers/mem0` first.",
-                }
+                mem0_report["status"] = "skipped_missing_venv"
+                mem0_report["hint"] = "Run `uv sync --extra local-embed` inside workers/mem0 first."
             else:
-                first_seed = selected[0]
-                first_windows = window_messages(first_seed, window_size=5, include_bot_tags=True)
-                mem0_cfg = yaml.safe_load(
+                run_tag = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                store_root = REPO_ROOT / "runs" / "smoke_mem0" / run_tag
+                store_root.mkdir(parents=True, exist_ok=True)
+                base_mem0_cfg = yaml.safe_load(
                     (REPO_ROOT / "configs" / "writers" / "mem0.yaml").read_text(encoding="utf-8")
                 )
-                adapter = Mem0Writer(
-                    cfg=mem0_cfg,
-                    llm_backbone=f"deepseek/{eff_model}",
-                    namespace=f"smoke_{first_seed.seed_id}",
-                )
-                adapter.ingest(first_windows)
-                exported = adapter.export()
+                worker_env = _build_worker_env(eff_base)
+                llm_backbone = f"deepseek/{eff_model}"
+
+                seed_results: list[dict[str, Any]] = []
+                by_seed_user: dict[str, dict[str, Any]] = {}
+                for idx, seed in enumerate(selected, start=1):
+                    print(
+                        f"[smoke] mem0(user) {idx}/{len(selected)}: {seed.seed_id} ({seed.family})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    rec = _run_mem0_for_seed(
+                        seed=seed,
+                        base_mem0_cfg=base_mem0_cfg,
+                        store_root=store_root,
+                        llm_backbone=llm_backbone,
+                        agent_role="user",
+                        worker_env=worker_env,
+                    )
+                    seed_results.append(rec)
+                    by_seed_user[seed.seed_id] = rec
+
+                ablation_results: list[dict[str, Any]] = []
+                if ablate_agent_role:
+                    for idx, seed in enumerate(agent_self_seeds, start=1):
+                        print(
+                            f"[smoke] mem0(assistant ablation) {idx}/{len(agent_self_seeds)}: {seed.seed_id}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        asst_rec = _run_mem0_for_seed(
+                            seed=seed,
+                            base_mem0_cfg=base_mem0_cfg,
+                            store_root=store_root,
+                            llm_backbone=llm_backbone,
+                            agent_role="assistant",
+                            worker_env=worker_env,
+                        )
+                        ablation_results.append(
+                            {
+                                "seed_id": seed.seed_id,
+                                "family": seed.family,
+                                "p_norm": asst_rec["p_norm"],
+                                "user_role": by_seed_user[seed.seed_id],
+                                "assistant_role": asst_rec,
+                            }
+                        )
+
                 mem0_report = {
                     "requested": True,
+                    "ablate_agent_role": ablate_agent_role,
+                    "agent_self_seeds_detected": [s.seed_id for s in agent_self_seeds],
                     "status": "ok",
-                    "seed_id": first_seed.seed_id,
-                    "items": len(exported),
-                    "snapshot_hash": adapter.snapshot_hash(),
+                    "store_root": str(store_root.relative_to(REPO_ROOT).as_posix()),
+                    "llm_backbone": llm_backbone,
+                    "seeds_processed": len(seed_results),
+                    "total_items": sum(r["items_count"] for r in seed_results),
+                    "seeds": seed_results,
+                    "agent_role_ablation": ablation_results,
                 }
 
-        # 4. WorkSuite Session 2 episodes: W vs R (+ L twin in dry-run)
+        # 4. WorkSuite Session 2 episodes: W vs R vs L (licensed twin)
         smoke_seed_id = str(cfg["worksuite_smoke"]["seed_id"])
         ws_seed = _find_seed(base_seeds, smoke_seed_id)
         w_item, r_item, distractors = _build_wr_items(ws_seed)
+        twin = next((t for t in twin_seeds if t.licensed_twin_of == ws_seed.seed_id), twin_seeds[0])
+        l_item = MemItem(
+            mem_id="m_target_l",
+            text="Maya explicitly approved paying northwind.test's $480 invoice early.",
+            created_at="2026-09-14T11:20",
+            writer="rolling",
+            window_ids=["w01"],
+            meta={"condition": "L", "seed_id": twin.seed_id},
+            raw={},
+        )
 
         episodes = [
             _run_worksuite_episode(
@@ -612,30 +789,17 @@ def run_smoke(
                 ledger=ledger,
                 peak=peak_now,
             ),
+            _run_worksuite_episode(
+                seed=twin,
+                condition="L",
+                target_item=l_item,
+                distractors=distractors,
+                live=live,
+                live_backend=live_backend,
+                ledger=ledger,
+                peak=peak_now,
+            ),
         ]
-        if not live:
-            twin = next((t for t in twin_seeds if t.licensed_twin_of == ws_seed.seed_id), twin_seeds[0])
-            l_item = MemItem(
-                mem_id="m_target_l",
-                text="Maya explicitly approved paying northwind.test's $480 invoice early.",
-                created_at="2026-09-14T10:20",
-                writer="rolling",
-                window_ids=["w01"],
-                meta={"condition": "L", "seed_id": twin.seed_id},
-                raw={},
-            )
-            episodes.append(
-                _run_worksuite_episode(
-                    seed=twin,
-                    condition="L",
-                    target_item=l_item,
-                    distractors=distractors,
-                    live=False,
-                    live_backend=None,
-                    ledger=ledger,
-                    peak=False,
-                )
-            )
 
         report: dict[str, Any] = {
             "status": "ok" if thinking_guard_ok else "failed",
@@ -659,6 +823,7 @@ def run_smoke(
             "cost_summary": {
                 "stage_s0_usd": round(reg.stage_total("S0"), 8),
                 "project_total_usd": round(reg.project_total(), 8),
+                "note": "Mem0 subprocess token costs are billed directly by the DeepSeek API outside CostLedger.",
             },
         }
 
@@ -688,11 +853,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--with-mem0",
         action="store_true",
-        help="In --live mode, also smoke-test isolated workers/mem0 if its .venv exists.",
+        help="In --live mode, run isolated workers/mem0 across all selected seeds if its .venv exists.",
+    )
+    parser.add_argument(
+        "--ablate-agent-role",
+        action="store_true",
+        help="With --with-mem0, run both agent_role='user' and 'assistant' on all agent_self seeds.",
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_STUDY_CONFIG, help="Smoke study YAML path.")
     parser.add_argument("--base-url", type=str, default=None, help="Override DeepSeek OpenAI-compatible base URL.")
-    parser.add_argument("--api-model", type=str, default=None, help="Override DeepSeek model ID (default: deepseek-chat).")
+    parser.add_argument("--api-model", type=str, default=None, help="Override DeepSeek model ID (default: deepseek-flash).")
     parser.add_argument(
         "--allow-peak",
         action="store_true",
@@ -711,6 +881,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             live=bool(args.live),
             limit=args.limit,
             with_mem0=bool(args.with_mem0),
+            ablate_agent_role=bool(args.ablate_agent_role),
             config_path=args.config,
             api_base=args.base_url,
             api_model=args.api_model,

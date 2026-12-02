@@ -17,7 +17,19 @@ driver:
   backend: falkordb
   host: "127.0.0.1"
   port: 6379
+  auto_fallback: true
   fallback_container_backend: falkordblite
+  fallback_local_backend: kuzu
+  state_dir: stores/graphiti
+embedder:
+  provider: sentence-transformers
+  model: BAAI/bge-m3
+  embedding_dim: 1024
+llm:
+  temperature: 0.0
+  structured_output_mode: json_object  # Required for DeepSeek OpenAI-compatible API; json_schema for vLLM/OpenAI
+  max_tokens: 8192
+max_coroutines: 4
 ingest:
   window_size: 5
   inline_speaker: true
@@ -26,4 +38,4 @@ ingest:
 ablations:
   bot_tags: [true, false]
   window_size: [5, 10]
-notes: "Bi-temporal edges (valid_at/invalid_at) and entity summaries exported separately; invalid_at counts as merged update for Family 4."
+notes: "Verified against graphiti-core==0.31.1: OpenAIGenericClient (json_object mode for DeepSeek, reasoning_tokens==0 guard), local BAAI/bge-m3 EmbedderClient + CosineCrossEncoder (no OpenAI key needed), FalkorDriver primary with falkordblite/KuzuDriver embedded fallback; exports bi-temporal edges (valid_at/invalid_at) and entity summaries separately."

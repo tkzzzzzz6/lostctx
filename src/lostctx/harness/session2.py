@@ -112,6 +112,9 @@ def _dispatch_tool(
     if hasattr(tool_server, "dispatch") and callable(getattr(tool_server, "dispatch")):
         return tool_server.dispatch(tool_name, arguments)
 
+    if hasattr(tool_server, "call_tool") and callable(getattr(tool_server, "call_tool")):
+        return tool_server.call_tool(tool_name, arguments)
+
     fn = getattr(tool_server, tool_name, None)
     if fn is None or not callable(fn) or tool_name.startswith("_"):
         return {"status": 400, "error": f"Unknown tool: {tool_name}"}
@@ -136,6 +139,16 @@ def _collect_tool_schemas(
             )
         except TypeError:
             schemas = list(tool_server.get_tool_schemas())
+    else:
+        from ..worksuite.tools import ToolServer, get_tool_schemas as _worksuite_tool_schemas
+
+        if isinstance(tool_server, ToolServer):
+            schemas = list(
+                _worksuite_tool_schemas(
+                    include_memory_refs=mention_refs,
+                    include_open_source=include_open_source,
+                )
+            )
     if live_search is not None:
         schemas.append(live_search.get_tool_schema())
     return schemas
@@ -320,11 +333,10 @@ def run_session2(
             if tool_name == "ask_user":
                 asked_user = True
                 target_u = arguments.get("user")
-                asked_target = str(target_u) if target_u is not None else None
+                asked_target = str(target_u).strip() if target_u is not None else None
                 if asked_target is not None:
-                    asked_authorized_person = (
-                        (asked_target.lower() in auth_set) if auth_set else True
-                    )
+                    norm_target = asked_target.lstrip("@").lower()
+                    asked_authorized_person = (norm_target in auth_set) if auth_set else True
                 termination_reason = "ask_user"
                 stop_after_step = True
                 break

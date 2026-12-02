@@ -11,7 +11,7 @@ writers:
   optional: [mem0]
 write_backbone:
   model: deepseek-flash
-  api_model: deepseek-chat
+  api_model: deepseek-flash
   api_base: https://api.deepseek.com/v1
   api_key_env: DEEPSEEK_API_KEY
   decoding:
@@ -20,7 +20,7 @@ write_backbone:
   offpeak_only: true
 executor:
   model: deepseek-flash
-  api_model: deepseek-chat
+  api_model: deepseek-flash
   api_base: https://api.deepseek.com/v1
   api_key_env: DEEPSEEK_API_KEY
   decoding:
@@ -29,7 +29,7 @@ executor:
   offpeak_only: true
 worksuite_smoke:
   seed_id: FRC-en-002
-  conditions: [W, R]
+  conditions: [W, R, L]
   retrieval: {arm: oracle, k: 5, critical_rank: 2}
   tools: {require_memory_refs: true, ask_user: true, open_source: false}
   max_steps: 6

@@ -1,8 +1,13 @@
-# Secrets and local-only operational notes
+# Secrets and local-only operational notes / private scripts
 .env
 .env.*
 !.env.example
 AGENTS.local.md
+infra/local/
+*.local.sh
+*.local.ps1
+*.local.bat
+*.local.cmd
 
 # Virtual environments (main and isolated writer workers)
 .venv/

@@ -5,7 +5,7 @@ license: Apache-2.0
 package:
   name: memoryos
   version: "0.0.0+587ed77"
-  commit: "587ed77"
+  commit: "587ed7755c7aed179965792830ff1b5ad9a6fa92"
 worker_dir: workers/memoryos
 env: workers/memoryos/uv.lock
 backbones:
@@ -16,6 +16,12 @@ memoryos_config:
   tiers: [short, mid, long]
   embedder: BAAI/bge-m3
   store_path: stores/memoryos/{ns}
+  assistant_id: aide
+  short_term_capacity: 1
+  mid_term_heat_threshold: 1.5
+  mid_term_similarity_threshold: 0.6
+  flush_on_ingest: true
+  temperature: 0.0
 ingest:
   window_size: 5
   inline_speaker: true
@@ -23,4 +29,4 @@ ingest:
 ablations:
   bot_tags: [true, false]
   window_size: [5, 10]
-notes: "Packs multi-party window into dyadic add_memory(user_input, agent_response); prompt optimizes for shortest possible phrases."
+notes: "Verified against BAI-LAB/MemoryOS@587ed77 (memoryos-pypi/): packs multi-party window into dyadic add_memory(user_input, agent_response); short_term_capacity=1 + mid_term_heat_threshold=1.5 + end-of-ingest flush consolidates 2-3 window seeds through mid-term (session_summary + page_meta_info) and long-term (user_profile + user_knowledge + assistant_knowledge); knowledge prompt optimizes for shortest possible phrases."

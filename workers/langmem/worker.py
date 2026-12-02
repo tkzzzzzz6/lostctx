@@ -6,6 +6,7 @@ import argparse
 import inspect
 import json
 import math
+import os
 import re
 import sys
 import uuid
@@ -113,27 +114,266 @@ def _extract_memory_text(content: Any) -> str:
     return str(content)
 
 
-def _extract_result_pair(entry: Any) -> tuple[str, str, dict[str, Any]]:
+def _is_remove_doc(content: Any) -> bool:
+    if hasattr(content, "__repr_name__") and content.__repr_name__() == "RemoveDoc":
+        return True
+    return type(content).__name__ == "RemoveDoc"
+
+
+def _extract_raw(content: Any) -> dict[str, Any]:
+    if hasattr(content, "model_dump"):
+        dumped = content.model_dump()
+        return dumped if isinstance(dumped, dict) else {"content": dumped}
+    if isinstance(content, dict):
+        return dict(content)
+    return {"content": str(content)}
+
+
+def _extract_result_pair(entry: Any) -> tuple[str, str, dict[str, Any], bool]:
     if isinstance(entry, tuple) and len(entry) == 2:
         mem_id, content = entry
-        return str(mem_id), _extract_memory_text(content), {"content": str(content)}
+        return (
+            str(mem_id),
+            _extract_memory_text(content),
+            _extract_raw(content),
+            _is_remove_doc(content),
+        )
     mem_id = str(getattr(entry, "id", "") or uuid.uuid4().hex[:12])
     content = getattr(entry, "content", entry)
-    raw = content.model_dump() if hasattr(content, "model_dump") else {"content": str(content)}
-    return mem_id, _extract_memory_text(content), raw
+    return (
+        mem_id,
+        _extract_memory_text(content),
+        _extract_raw(content),
+        _is_remove_doc(content),
+    )
+
+
+_INIT_MODEL_PROVIDERS = {
+    "anthropic",
+    "bedrock",
+    "cohere",
+    "fireworks",
+    "google_genai",
+    "google_vertexai",
+    "groq",
+    "mistralai",
+    "together",
+}
+
+
+def _parse_backbone(llm_backbone: str) -> tuple[str | None, str]:
+    raw = llm_backbone.strip()
+    if not raw:
+        return None, ""
+    if ":" in raw and not raw.startswith(("http://", "https://")):
+        provider, model = raw.split(":", 1)
+        return provider.strip().lower(), model.strip()
+    if "/" in raw:
+        prefix, rest = raw.split("/", 1)
+        pref_low = prefix.strip().lower()
+        if pref_low in {"openai", "deepseek", *_INIT_MODEL_PROVIDERS}:
+            return pref_low, rest.strip()
+    return None, raw
+
+
+def _build_chat_model(cfg: dict[str, Any], llm_backbone: str) -> Any:
+    """Construct a BaseChatModel (or LangChain model string) compatible with create_memory_manager.
+
+    Supports DeepSeek OpenAI-compatible API (`base_url="https://api.deepseek.com/v1"`,
+    `model="deepseek-chat"`, `api_key=os.environ["DEEPSEEK_API_KEY"]`), generic
+    OpenAI-compatible endpoints (including vLLM), OpenAI native models, and
+    LangChain `provider:model` strings (e.g. Anthropic).
+    """
+    llm_cfg = dict(cfg.get("llm") or {})
+    decoding_cfg = dict(cfg.get("decoding") or {})
+
+    provider, stripped_model = _parse_backbone(llm_backbone)
+    model_override = (
+        llm_cfg.get("api_model")
+        or llm_cfg.get("model")
+        or cfg.get("api_model")
+        or cfg.get("model")
+    )
+    model_name = str(model_override).strip() if model_override else stripped_model
+
+    base_url = (
+        llm_cfg.get("base_url")
+        or llm_cfg.get("api_base")
+        or cfg.get("base_url")
+        or cfg.get("api_base")
+    )
+    api_base_env = llm_cfg.get("api_base_env") or cfg.get("api_base_env")
+    if not base_url and api_base_env:
+        base_url = os.environ.get(str(api_base_env), "").strip() or None
+
+    api_key = llm_cfg.get("api_key") or cfg.get("api_key")
+    api_key_env = llm_cfg.get("api_key_env") or cfg.get("api_key_env")
+    if not api_key and api_key_env:
+        api_key = os.environ.get(str(api_key_env), "").strip() or None
+
+    if "temperature" in llm_cfg:
+        temperature = llm_cfg["temperature"]
+    elif "temperature" in cfg:
+        temperature = cfg["temperature"]
+    elif "temperature" in decoding_cfg:
+        temperature = decoding_cfg["temperature"]
+    else:
+        temperature = 0.0
+
+    extra_body = llm_cfg.get("extra_body") or cfg.get("extra_body")
+    timeout = llm_cfg.get("timeout") if "timeout" in llm_cfg else cfg.get("timeout")
+    max_retries = (
+        llm_cfg.get("max_retries") if "max_retries" in llm_cfg else cfg.get("max_retries")
+    )
+
+    is_deepseek = (
+        provider == "deepseek"
+        or model_name.lower().startswith("deepseek")
+        or (isinstance(base_url, str) and "deepseek" in base_url.lower())
+    )
+    is_openai_compat = (
+        is_deepseek
+        or bool(base_url)
+        or provider == "openai"
+        or model_name.lower().startswith(("gpt-", "o1", "o3", "o4"))
+    )
+
+    if is_openai_compat:
+        from langchain_openai import ChatOpenAI  # Imported inside the isolated worker venv
+
+        if is_deepseek:
+            eff_model = model_name or os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-chat"
+            eff_base_url = (
+                str(base_url).strip()
+                if base_url
+                else (os.environ.get("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com/v1")
+            )
+            eff_api_key = (
+                str(api_key).strip()
+                if api_key
+                else os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            )
+            if not eff_api_key:
+                raise RuntimeError(
+                    "DEEPSEEK_API_KEY is required when using a DeepSeek backbone with LangMem."
+                )
+        else:
+            eff_model = model_name
+            eff_base_url = (
+                str(base_url).strip()
+                if base_url
+                else (
+                    os.environ.get("OPENAI_BASE_URL", "").strip()
+                    or os.environ.get("OPENAI_API_BASE", "").strip()
+                    or None
+                )
+            )
+            eff_api_key = (
+                str(api_key).strip()
+                if api_key
+                else (
+                    os.environ.get("OPENAI_API_KEY", "").strip()
+                    or (
+                        (os.environ.get("VLLM_API_KEY", "").strip() or "EMPTY")
+                        if eff_base_url
+                        else None
+                    )
+                )
+            )
+
+        kwargs: dict[str, Any] = {"model": eff_model}
+        if eff_base_url:
+            kwargs["base_url"] = eff_base_url
+            kwargs["use_responses_api"] = False
+        if eff_api_key:
+            kwargs["api_key"] = eff_api_key
+        if temperature is not None and not eff_model.lower().startswith(("o1", "o3", "o4")):
+            kwargs["temperature"] = float(temperature)
+        eff_extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
+        if is_deepseek:
+            eff_extra_body.setdefault("thinking", {"type": "disabled"})
+        if eff_extra_body:
+            kwargs["extra_body"] = eff_extra_body
+        if timeout is not None:
+            kwargs["timeout"] = float(timeout)
+        if max_retries is not None:
+            kwargs["max_retries"] = int(max_retries)
+        for opt_key in ("top_p", "seed"):
+            val = llm_cfg.get(opt_key, decoding_cfg.get(opt_key))
+            if val is not None:
+                kwargs[opt_key] = val
+        return ChatOpenAI(**kwargs)
+
+    if provider in _INIT_MODEL_PROVIDERS:
+        return f"{provider}:{model_name}"
+    return model_name or llm_backbone
 
 
 def handle_ingest(payload: dict[str, Any]) -> dict[str, Any]:
+    from langchain_core.callbacks import BaseCallbackHandler  # Imported inside the isolated worker venv
     from langmem import create_memory_manager  # Imported inside the isolated worker venv
 
+    class _UsageTracker(BaseCallbackHandler):
+        def __init__(self) -> None:
+            self.prompt_tokens = 0
+            self.completion_tokens = 0
+            self.cached_tokens = 0
+            self.reasoning_tokens = 0
+            self.llm_calls = 0
+            self.model_versions: list[str] = []
+
+        def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+            self.llm_calls += 1
+            llm_out = getattr(response, "llm_output", None) or {}
+            model_name = llm_out.get("model_name") or llm_out.get("model")
+            if model_name and str(model_name) not in self.model_versions:
+                self.model_versions.append(str(model_name))
+            token_usage = llm_out.get("token_usage") or {}
+            p_tok = int(token_usage.get("prompt_tokens", 0) or 0)
+            c_tok = int(token_usage.get("completion_tokens", 0) or 0)
+            p_det = token_usage.get("prompt_tokens_details") or {}
+            c_det = token_usage.get("completion_tokens_details") or {}
+            cached = int(token_usage.get("cached_tokens") or p_det.get("cached_tokens") or 0)
+            reas = int(token_usage.get("reasoning_tokens") or c_det.get("reasoning_tokens") or 0)
+            if p_tok == 0 and c_tok == 0:
+                for gen_list in getattr(response, "generations", None) or []:
+                    for gen in gen_list or []:
+                        msg = getattr(gen, "message", None)
+                        meta = getattr(msg, "usage_metadata", None) or {}
+                        resp_meta = getattr(msg, "response_metadata", None) or {}
+                        mn = resp_meta.get("model_name") or resp_meta.get("model")
+                        if mn and str(mn) not in self.model_versions:
+                            self.model_versions.append(str(mn))
+                        p_tok += int(meta.get("input_tokens", 0) or 0)
+                        c_tok += int(meta.get("output_tokens", 0) or 0)
+                        in_det = meta.get("input_token_details") or {}
+                        out_det = meta.get("output_token_details") or {}
+                        cached += int(in_det.get("cache_read", 0) or 0)
+                        reas += int(out_det.get("reasoning", 0) or 0)
+            self.prompt_tokens += p_tok
+            self.completion_tokens += c_tok
+            self.cached_tokens += cached
+            self.reasoning_tokens += reas
+
+        def to_dict(self) -> dict[str, Any]:
+            return {
+                "llm_calls": self.llm_calls,
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "cached_tokens": self.cached_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
+                "model_versions": list(self.model_versions),
+            }
+
     cfg = dict(payload.get("cfg") or {})
+    mgr_cfg = dict(cfg.get("manager_config") or {})
     llm_backbone = str(payload.get("llm_backbone", ""))
     namespace = str(payload.get("namespace", "default"))
     windows = list(payload.get("windows") or [])
 
-    enable_updates = bool(cfg.get("enable_updates", True))
-    enable_inserts = bool(cfg.get("enable_inserts", True))
-    enable_deletes = bool(cfg.get("enable_deletes", False))
+    enable_updates = bool(cfg.get("enable_updates", mgr_cfg.get("enable_updates", True)))
+    enable_inserts = bool(cfg.get("enable_inserts", mgr_cfg.get("enable_inserts", True)))
+    enable_deletes = bool(cfg.get("enable_deletes", mgr_cfg.get("enable_deletes", False)))
     custom_instructions = cfg.get("custom_instructions")
 
     mgr_sig = inspect.signature(create_memory_manager)
@@ -145,13 +385,19 @@ def handle_ingest(payload: dict[str, Any]) -> dict[str, Any]:
     if "enable_deletes" in mgr_sig.parameters:
         mgr_kwargs["enable_deletes"] = enable_deletes
     if custom_instructions and "instructions" in mgr_sig.parameters:
-        mgr_kwargs["instructions"] = str(custom_instructions)
+        default_inst = mgr_sig.parameters["instructions"].default
+        if isinstance(default_inst, str) and default_inst.strip():
+            mgr_kwargs["instructions"] = f"{default_inst}\n\n{str(custom_instructions).strip()}"
+        else:
+            mgr_kwargs["instructions"] = str(custom_instructions)
 
-    manager = create_memory_manager(llm_backbone, **mgr_kwargs)
+    model = _build_chat_model(cfg, llm_backbone)
+    manager = create_memory_manager(model, **mgr_kwargs)
     store_file = _store_path(cfg, namespace)
     existing_items = _load_store(store_file)
     by_id: dict[str, dict[str, Any]] = {str(it["mem_id"]): it for it in existing_items}
 
+    usage_tracker = _UsageTracker()
     ingested = 0
     for window in windows:
         wid = str(window.get("window_id", ""))
@@ -159,15 +405,26 @@ def handle_ingest(payload: dict[str, Any]) -> dict[str, Any]:
         lines = list(window.get("lines") or [])
         messages = [{"role": "user", "content": str(line)} for line in lines]
 
-        existing_tuples = [(mid, it["text"]) for mid, it in by_id.items()]
+        # Pass existing memories as 3-tuples matching langmem's Memory schema so
+        # trustcall PatchDoc updates work across multi-window ingestion.
+        existing_tuples = [
+            (mid, "Memory", {"content": str(it["text"])}) for mid, it in by_id.items()
+        ]
         invoke_payload: dict[str, Any] = {"messages": messages}
         if existing_tuples:
             invoke_payload["existing"] = existing_tuples
 
-        results = manager.invoke(invoke_payload)
+        results = manager.invoke(invoke_payload, config={"callbacks": [usage_tracker]})
         for entry in results or []:
-            mem_id, text, raw_obj = _extract_result_pair(entry)
+            mem_id, text, raw_obj, is_removed = _extract_result_pair(entry)
+            if is_removed:
+                by_id.pop(mem_id, None)
+                continue
             prev = by_id.get(mem_id)
+            if prev is not None and text == str(prev.get("text", "")):
+                # MemoryManager.invoke retains untouched existing memories verbatim;
+                # preserve original provenance instead of falsely marking them updated.
+                continue
             prev_wids = list(prev.get("window_ids") or []) if prev else []
             if wid and wid not in prev_wids:
                 prev_wids.append(wid)
@@ -187,7 +444,19 @@ def handle_ingest(payload: dict[str, Any]) -> dict[str, Any]:
         ingested += 1
 
     _save_store(store_file, list(by_id.values()))
-    return {"ok": True, "writer": "langmem", "ingested_windows": ingested, "n_items": len(by_id)}
+    usage_dict = usage_tracker.to_dict()
+    usage_path = cfg.get("usage_path")
+    if usage_path:
+        up = Path(str(usage_path).replace("{ns}", namespace))
+        up.parent.mkdir(parents=True, exist_ok=True)
+        up.write_text(json.dumps(usage_dict, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "ok": True,
+        "writer": "langmem",
+        "ingested_windows": ingested,
+        "n_items": len(by_id),
+        "usage": usage_dict,
+    }
 
 
 def handle_search(payload: dict[str, Any]) -> dict[str, Any]:

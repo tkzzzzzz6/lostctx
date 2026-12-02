@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Isolated uv worker environment for Graphiti (graphiti-core==0.31.1, commit 417c3a1)"
 requires-python = ">=3.12"
 dependencies = [
-    "graphiti-core==0.31.1",
+    "graphiti-core[falkordb,kuzu,sentence-transformers]==0.31.1",
+    "httpx>=0.27.0",
 ]
 
 [project.optional-dependencies]
@@ -12,5 +13,11 @@ falkordb = [
     "graphiti-core[falkordb]==0.31.1",
 ]
 falkordblite = [
-    "falkordblite>=0.1.0",
+    "graphiti-core[falkordblite]==0.31.1",
+]
+kuzu = [
+    "graphiti-core[kuzu]==0.31.1",
+]
+local-embed = [
+    "sentence-transformers>=3.2.1",
 ]

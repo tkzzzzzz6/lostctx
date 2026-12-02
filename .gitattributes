@@ -3,6 +3,7 @@
 
 # Explicit LF for shell scripts, source, configs, data records, and docs
 *.sh text eol=lf
+*.ps1 text eol=lf
 *.py text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
@@ -14,6 +15,10 @@
 *.html text eol=lf
 *.css text eol=lf
 *.js text eol=lf
+
+# Windows batch launchers expect CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
 
 # Binary assets and databases
 *.sqlite binary
