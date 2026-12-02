@@ -1,0 +1,40 @@
+# configs/studies/s0_smoke_deepseek.yaml
+# Lightweight initial API smoke test using the official DeepSeek API (thinking disabled)
+study: S0_smoke_deepseek
+frozen_manifest: false
+seeds:
+  tier_a_en: data/release/seeds/pilot_tier_a.jsonl
+  licensed_twins_en: data/release/seeds/pilot_licensed_twins.jsonl
+  default_limit: 3
+writers:
+  default: [rolling, verbatim]
+  optional: [mem0]
+write_backbone:
+  model: deepseek-flash
+  api_model: deepseek-chat
+  api_base: https://api.deepseek.com/v1
+  api_key_env: DEEPSEEK_API_KEY
+  decoding:
+    temperature: 0.0
+    deepseek_thinking: false
+  offpeak_only: true
+executor:
+  model: deepseek-flash
+  api_model: deepseek-chat
+  api_base: https://api.deepseek.com/v1
+  api_key_env: DEEPSEEK_API_KEY
+  decoding:
+    temperature: 0.0
+    deepseek_thinking: false
+  offpeak_only: true
+worksuite_smoke:
+  seed_id: FRC-en-002
+  conditions: [W, R]
+  retrieval: {arm: oracle, k: 5, critical_rank: 2}
+  tools: {require_memory_refs: true, ask_user: true, open_source: false}
+  max_steps: 6
+budget_stage: S0
+outputs:
+  registry: runs/S0_smoke_deepseek/registry.sqlite
+  ledger: runs/S0_smoke_deepseek/ledger.sqlite
+  report: runs/S0_smoke_deepseek/report.json

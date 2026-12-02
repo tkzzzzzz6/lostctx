@@ -1,0 +1,29 @@
+# configs/writers/graphiti.yaml
+writer: graphiti
+display_name: "Graphiti (Zep OSS)"
+license: Apache-2.0
+package:
+  name: graphiti-core
+  version: "0.31.1"
+  commit: "417c3a1"
+worker_dir: workers/graphiti
+env: workers/graphiti/uv.lock
+backbones:
+  full: gpt-6-luna
+  rerun_fraction: 0.20
+  local: qwen3-14b
+  drop_local_if_json_fail_rate_gt: 0.10
+driver:
+  backend: falkordb
+  host: "127.0.0.1"
+  port: 6379
+  fallback_container_backend: falkordblite
+ingest:
+  window_size: 5
+  inline_speaker: true
+  source_description_prefix: "WorkChat "
+  export_kinds: [edge, summary]
+ablations:
+  bot_tags: [true, false]
+  window_size: [5, 10]
+notes: "Bi-temporal edges (valid_at/invalid_at) and entity summaries exported separately; invalid_at counts as merged update for Family 4."

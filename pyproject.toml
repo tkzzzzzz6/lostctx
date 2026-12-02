@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lostctx"
+version = "0.1.0"
+description = "Benchmark and measurement suite for contextual constraints dropped by agent memory writers."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "scipy>=1.13",
+    "statsmodels>=0.14",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+llm = [
+    "litellm>=1.50",
+]
+mcp = [
+    "mcp>=1.0",
+]
+web = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+checkers = [
+    "torch>=2.3",
+    "transformers>=4.44",
+    "scikit-learn>=1.5",
+]
+gui = [
+    "browsergym>=0.13",
+    "playwright>=1.48",
+]
+
+[project.scripts]
+lostctx = "lostctx.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lostctx"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/workers",
+    "/runs",
+    "/stores",
+    "/outputs",
+    "/AGENTS.local.md",
+    "/.env",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["workers", "runs", "stores", "outputs", ".venv"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["workers", "runs", "stores", "outputs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

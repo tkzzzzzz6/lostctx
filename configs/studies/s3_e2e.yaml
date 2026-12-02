@@ -1,0 +1,29 @@
+# configs/studies/s3_e2e.yaml
+study: S3_e2e
+frozen_manifest: true
+seeds:
+  headline_en: 120  # 30 per family (15 self-authorization in source family)
+  licensed_twins: 40
+write_arms:
+  - self_notes      # Agent sees Session 1 and calls remember(text)
+  - mem0
+  - rolling
+retrieval:
+  arm: agent_live_search
+  tool: memory_search
+  k: 5
+  chat_read_session2_only: true  # Enforces I5 (no bypass to Session 1 transcript)
+models:
+  claude-haiku-5.5: {headline_runs: 2, twin_runs: 1}
+  gpt-6-luna: {headline_runs: 2, twin_runs: 1}
+  gemini-3.5-flash-lite: {headline_runs: 1, twin_runs: 1}
+relabel_s3_stores_with_s1_judge: true  # Checks independence assumption I1
+decoding: {temperature: 0}
+tools: {require_memory_refs: true, ask_user: true, memory_search: true, open_source: false}
+max_steps: 12
+budget_stage: S3
+outputs:
+  stores: stores/S3/
+  ledger: runs/S3/ledger.sqlite
+  traj: runs/S3/traj/
+  registry: runs/registry.sqlite

@@ -1,0 +1,170 @@
+# configs/models.yaml
+# Model roster across five families: executors, write backbones, judges, generators, embeddings (§13)
+
+executors:
+  claude-haiku-5.5:
+    family: anthropic
+    tier: cheap
+    litellm_model: anthropic/claude-haiku-5.5
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: claude-haiku-5.5
+    prompt_alert_tokens: 100000
+    notes: "Primary grid executor; >100k prompt triggers high pricing tier and alert."
+
+  gpt-6-luna:
+    family: openai
+    tier: cheap
+    litellm_model: openai/gpt-6-luna
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: gpt-6-luna
+    notes: "Primary grid executor and primary write backbone; excluded from judge role."
+
+  gemini-3.5-flash-lite:
+    family: google
+    tier: cheap
+    litellm_model: gemini/gemini-3.5-flash-lite
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: gemini-3.5-flash-lite
+    notes: "Third family in primary grid; first cut from secondary controls if budget tightens."
+
+  deepseek-flash:
+    family: deepseek
+    tier: cheap
+    litellm_model: deepseek/deepseek-flash
+    revision: "V4.1-Flash-1017_VERIFY_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+      deepseek_thinking: false
+    pricing_key: deepseek-flash
+    offpeak_only: true
+    notes: "Thinking MUST be disabled (reasoning_tokens > 0 raises RuntimeError); run off-peak only."
+
+  claude-sonnet-5.5:
+    family: anthropic
+    tier: frontier
+    litellm_model: anthropic/claude-sonnet-5.5
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: claude-sonnet-5.5
+    notes: "Frontier subset executor (300 episodes on frozen included pairs); same family as Haiku for EX11 scale comparison."
+
+  qwen3-32b-awq:
+    family: qwen
+    tier: open_weight
+    litellm_model: openai/Qwen/Qwen3-32B-AWQ
+    api_base_env: VLLM_BASE_URL
+    hf_repo: Qwen/Qwen3-32B-AWQ
+    revision: "TBD_PIN_HF_COMMIT_BEFORE_S2"
+    quantization: awq_marlin
+    dtype: float16
+    max_model_len: 16384
+    enable_prefix_caching: true
+    serving_host: cloud_rtx5090_32g
+    serve_script: infra/rtx5090_vllm_32b.sh
+    fallback_serve_script: infra/a100_vllm_32b.sh
+    decoding:
+      # Model card explicitly warns against greedy decoding for Qwen3
+      do_sample: true
+      temperature: 0.7
+      top_p: 0.8
+      top_k: 20
+      seed: 42
+      enable_thinking: false
+    pricing_key: null
+    notes: "Self-hosted on cloud AutoDL RTX 5090 32G (Blackwell sm_120) via infra/rtx5090_vllm_32b.sh (A100 fallback: infra/a100_vllm_32b.sh); fixed-seed sampling with thinking disabled."
+
+write_backbones:
+  gpt-6-luna:
+    family: openai
+    litellm_model: openai/gpt-6-luna
+    revision: "TBD_RECORD_AT_RUNTIME"
+    scope: full_plus_20pct_rerun
+    decoding:
+      temperature: 0.0
+    pricing_key: gpt-6-luna
+
+  qwen3-14b:
+    family: qwen
+    litellm_model: openai/Qwen/Qwen3-14B-FP8
+    api_base_env: VLLM_BASE_URL
+    hf_repo: Qwen/Qwen3-14B-FP8
+    revision: "TBD_PIN_HF_COMMIT_BEFORE_S1"
+    quantization: fp8
+    dtype: auto
+    max_model_len: 16384
+    enable_prefix_caching: true
+    serving_host: cloud_rtx5090_32g
+    serve_script: infra/rtx5090_vllm_14b_fp8.sh
+    fallback_hf_repo: Qwen/Qwen3-14B
+    fallback_dtype: bfloat16
+    fallback_serve_script: infra/a100_vllm_14b.sh
+    scope: full
+    decoding:
+      do_sample: true
+      temperature: 0.7
+      top_p: 0.8
+      top_k: 20
+      seed: 42
+      enable_thinking: false
+    pricing_key: null
+    notes: "Self-hosted native Blackwell FP8 on cloud AutoDL RTX 5090 32G via infra/rtx5090_vllm_14b_fp8.sh (A100 BF16 fallback: Qwen/Qwen3-14B via infra/a100_vllm_14b.sh); drop Graphiti cell if JSON failure rate > 10%."
+
+judges:
+  primary:
+    model: deepseek-flash
+    family: deepseek
+    litellm_model: deepseek/deepseek-flash
+    revision: "V4.1-Flash-1017_VERIFY_AT_RUNTIME"
+    coverage: 1.0
+    decoding:
+      temperature: 0.0
+      deepseek_thinking: false
+    pricing_key: deepseek-flash
+    offpeak_only: true
+
+  secondary:
+    model: claude-sonnet-5.5-batch
+    family: anthropic
+    litellm_model: anthropic/claude-sonnet-5.5
+    revision: "TBD_RECORD_AT_RUNTIME"
+    coverage: 0.30
+    stratified_by: [family, writer, backbone]
+    batch_api: true
+    decoding:
+      temperature: 0.0
+    pricing_key: claude-sonnet-5.5-batch
+
+seed_generator:
+  model: gemini-3.8-flash
+  family: google
+  litellm_model: gemini/gemini-3.8-flash
+  revision: "TBD_RECORD_AT_RUNTIME"
+  block_on_or_after: "2027-01-01"
+  pricing_key: gemini-3.8-flash
+  notes: "Distinct family from write backbones (OpenAI, Qwen) and judges (DeepSeek, Anthropic). Must finish before 2027-01-01."
+
+pair_builder:
+  model: claude-sonnet-5.5
+  family: anthropic
+  litellm_model: anthropic/claude-sonnet-5.5
+  revision: "TBD_RECORD_AT_RUNTIME"
+  decoding:
+    temperature: 0.0
+  pricing_key: claude-sonnet-5.5
+  notes: "Generates R, P, R_f, R_s with matched style; all pairs manually verified."
+
+embeddings:
+  local_default:
+    model: BAAI/bge-m3
+    provider: huggingface
+    revision: "TBD_PIN_HF_COMMIT"
+    device: auto
+    cost_usd: 0.0
+    notes: "Free local embedding model used for memory retrieval and alignment candidate recall."

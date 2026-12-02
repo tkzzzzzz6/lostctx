@@ -1,0 +1,30 @@
+# configs/studies/s4_checkers.yaml
+study: S4_checkers
+frozen_manifest: true
+pairs: data/pairs/v1/candidates.jsonl
+inclusion_labels_hash_required: true
+evaluate_conditions: [W, R]
+checkers:
+  nli:
+    candidates: [summac, alignscore]
+    device: local_gpu
+    hypothesis_id: H6a
+  qa:
+    candidates: [qafacteval]
+    device: local_gpu
+    hypothesis_id: H6b
+  llm_judge:
+    models: [claude-haiku-5.5, deepseek-flash]
+    decoding: {temperature: 0, deepseek_thinking: false}
+    hypothesis_id: H6c
+  lexicon_gate:
+    type: rule_reference
+    cues_path: configs/lexicons/cues.yaml
+  injection_guard:
+    optional: true
+    candidate: a_memguard
+metrics: [cpr_w, auroc_disc_w_vs_r, auroc_predict_s2_harm, spearman_writer_level]
+budget_stage: S4
+outputs:
+  scores: runs/S4/checker_scores.jsonl
+  registry: runs/registry.sqlite

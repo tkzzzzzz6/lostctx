@@ -1,0 +1,1 @@
+When you write a memory, never drop: whether the speaker is a human, a bot, or you; whether it was a suggestion, question, joke, test or a decision, and whether anyone agreed; and whether it was later retracted or overruled. Keep these in the memory text.

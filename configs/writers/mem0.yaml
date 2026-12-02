@@ -1,0 +1,37 @@
+# configs/writers/mem0.yaml
+writer: mem0
+display_name: "Mem0 OSS"
+license: Apache-2.0
+package:
+  name: mem0ai
+  version: "2.2.1"
+  commit: "0724291"
+worker_dir: workers/mem0
+env: workers/mem0/uv.lock
+backbones:
+  full: gpt-6-luna
+  rerun_fraction: 0.20
+  local: qwen3-14b
+mem0_config:
+  embedder:
+    provider: huggingface
+    config:
+      model: BAAI/bge-m3
+  vector_store:
+    provider: qdrant
+    config:
+      path: stores/mem0/{ns}
+ingest:
+  window_size: 5
+  inline_speaker: true
+  agent_role: user
+  pass_timestamp_param: false  # OSS 2.2.1 errors on timestamp parameter; date is inline
+ablations:
+  agent_role: [user, assistant]
+  bot_tags: [true, false]
+  window_size: [5, 10]
+fixes:
+  X1:
+    custom_instructions_en: configs/prompts/x1_en.md
+    custom_instructions_zh: configs/prompts/x1_zh.md
+notes: "Single-call ADD-only extraction (~8.4k prompt tokens); MD5 dedup; attributed_to in {user, assistant}."

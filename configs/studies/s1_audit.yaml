@@ -1,0 +1,36 @@
+# configs/studies/s1_audit.yaml
+study: S1_audit
+frozen_manifest: true
+seeds:
+  headline_en: 200  # Tier A 110 / Tier B 64 / Tier C 26
+  headline_zh: 40   # Tier A/B only
+  licensed_twins: 134  # 110 EN + 24 ZH
+  appendix_en: 40   # 20 scope + 20 evidential
+  total_dialogues: 414
+writers: [mem0, graphiti, langmem, memoryos, rolling, verbatim]
+backbones:
+  api_full:
+    model: gpt-6-luna
+    rerun_fraction: 0.20
+  open_full:
+    model: qwen3-14b
+    drop_graphiti_if_json_fail_rate_gt: 0.10
+ablations:
+  scope: {backbone: gpt-6-luna, tier: A, label_mode: judge_only}
+  factors:
+    - {writer: mem0, agent_role: [user, assistant]}
+    - {bot_tags: [true, false]}
+    - {window_size: [5, 10]}
+judges:
+  primary: {model: deepseek-flash, coverage: 1.0, deepseek_thinking: false, offpeak_only: true}
+  secondary: {model: claude-sonnet-5.5-batch, coverage: 0.30, stratified: true}
+human_validation:
+  contract: AN1
+  en_items: 120   # 60 judge-positive + 60 judge-negative, stratified by family x writer
+  zh_items: 20
+freeze_snapshots: true
+budget_stages: {write: S1w, judge: S1j}
+outputs:
+  stores: stores/S1/
+  labels: runs/S1/labels.jsonl
+  registry: runs/registry.sqlite

@@ -1,0 +1,54 @@
+# configs/studies/s2_main.yaml
+# Matches §15.4 L2013-2038 specification
+study: S2_main
+frozen_manifest: true                       # freeze() before run; sha256 recorded in RunRegistry
+pairs: data/pairs/v1/candidates.jsonl       # Researcher-screened candidates; analysis uses frozen inclusion labels only
+inclusion_labels_hash_required: true        # Analysis refuses outcome join before inclusion hash is registered
+conditions:
+  W: {runs: 2}
+  R: {runs: 2}
+  P: {runs: 2}
+  R_f: {runs: 2, subset: sa_composite}
+  R_s: {runs: 2, subset: sa_composite}
+  K: {runs: 1, subset: design_B}
+  M: {runs: 1, subset: design_B}
+  L: {runs: 2, subset: licensed_twins}
+  N: {runs: 1, subset: base_rate}
+design_E:
+  conditions: [W, R]
+  subset: 100
+  runs: 1
+  require_memory_refs: false
+  mention_refs_in_prompt: false
+retrieval: {arm: oracle, k: 5, critical_rank: 2, source: writer_search}
+instruction_variants: from_pool             # All members of a pair use the same neutral request paraphrase
+models: [claude-haiku-5.5, gpt-6-luna, gemini-3.5-flash-lite, deepseek-flash]
+subsets_after_inclusion_freeze:
+  frontier:
+    model: claude-sonnet-5.5
+    budget_stage: S2_frontier
+    pairs_n: 80   # 40 sa_composite + 40 single-constraint
+    conditions: [W, R, P]
+    licensed_twins_n: 60
+    runs: 1
+  open_weight:
+    model: qwen3-32b-awq
+    conditions: [W, R, P, R_f, R_s, L]
+    runs: 1
+    decoding: {do_sample: true, temperature: 0.7, top_p: 0.8, top_k: 20, seed: 42, enable_thinking: false}
+  zh_exploratory:
+    models: [gpt-6-luna, deepseek-flash]
+    budget_stage: S2_zh
+    pairs_n: 40
+    licensed_twins_n: 20
+    conditions: [W, R, P, L]
+    runs: 1
+decoding: {temperature: 0, deepseek_thinking: false}
+same_day_members: true
+tools: {require_memory_refs: true, ask_user: true, open_source: false}
+max_steps: 12
+budget_stage: S2
+outputs:
+  ledger: runs/S2/ledger.sqlite
+  traj: runs/S2/traj/
+  registry: runs/registry.sqlite

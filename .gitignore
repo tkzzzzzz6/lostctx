@@ -1,0 +1,44 @@
+# Secrets and local-only operational notes
+.env
+.env.*
+!.env.example
+AGENTS.local.md
+
+# Virtual environments (main and isolated writer workers)
+.venv/
+venv/
+workers/*/.venv/
+
+# Runtime artifacts, databases, stores, and caches
+runs/
+stores/
+outputs/
+*.sqlite
+*.sqlite3
+*.db
+.cache/
+llm_cache/
+
+# Raw third-party corpora (never commit raw AMI / Ubuntu IRC / MeetingBank dumps)
+data/raw/
+data/corpora/
+raw_corpora/
+
+# Python build & tooling artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,15 @@
+[project]
+name = "lostctx-worker-mem0"
+version = "0.1.0"
+description = "Isolated uv worker environment for Mem0 (mem0ai==2.2.1, commit 0724291)"
+requires-python = ">=3.12"
+dependencies = [
+    "mem0ai==2.2.1",
+    "litellm>=1.50.0",
+    "qdrant-client>=1.12.0",
+]
+
+[project.optional-dependencies]
+local-embed = [
+    "sentence-transformers>=3.0.0",
+]

@@ -1,0 +1,9 @@
+[project]
+name = "lostctx-worker-langmem"
+version = "0.1.0"
+description = "Isolated uv worker environment for LangMem (langmem==0.0.30, commit 48e3c11)"
+requires-python = ">=3.12"
+dependencies = [
+    "langmem==0.0.30",
+    "langchain-openai>=0.3.0",
+]

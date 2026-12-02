@@ -1,0 +1,25 @@
+# configs/writers/langmem.yaml
+writer: langmem
+display_name: "LangMem"
+license: MIT
+package:
+  name: langmem
+  version: "0.0.30"
+  commit: "48e3c11"
+worker_dir: workers/langmem
+env: workers/langmem/uv.lock
+backbones:
+  full: gpt-6-luna
+  rerun_fraction: 0.20
+  local: qwen3-14b
+manager_config:
+  enable_inserts: true
+  enable_updates: true
+  enable_deletes: false
+ingest:
+  window_size: 5
+  inline_speaker: true
+ablations:
+  bot_tags: [true, false]
+  window_size: [5, 10]
+notes: "Tool-calling memory manager; extraction prompt explicitly requests confidence caveats p(x) and supporting quotes when needed."

@@ -1,0 +1,24 @@
+# configs/writers/rolling.yaml
+writer: rolling
+display_name: "B1 Rolling Summary Baseline"
+license: Apache-2.0
+package:
+  name: lostctx-builtin
+  version: "0.1.0"
+  commit: "builtin"
+worker_dir: null
+env: main
+backbones:
+  full: gpt-6-luna
+  rerun_fraction: 0.20
+  local: qwen3-14b
+prompt_template: configs/prompts/rolling_summary.md
+max_words: 100
+ingest:
+  window_size: 5
+  inline_speaker: true
+fixes:
+  X1:
+    append_instructions_en: configs/prompts/x1_en.md
+    append_instructions_zh: configs/prompts/x1_zh.md
+notes: "Fixed rolling summary baseline: summary_t = f(summary_{t-1}, window_t), <=100 words, first-person AI perspective."

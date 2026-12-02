@@ -1,0 +1,54 @@
+# configs/budget.yaml
+# Project-wide hard budget guardrails and pricing events (§15.4, §17.2)
+
+project_cap_usd: 950.0  # Hard stop inside CostLedger; $50 external reserve to $1,000 total budget
+stage_envelopes_usd:
+  seed_gen: 8.0
+  tierC: 5.0
+  S0: 15.0
+  S1w: 17.0
+  S1j: 18.0
+  pairs: 12.0
+  S2: 65.0
+  S2_frontier: 23.0
+  S2_zh: 2.0
+  S3: 27.0
+  S4: 3.0
+  S5: 17.0
+  S7: 2.0
+
+stop_loss: 1.2          # Auto-pause if a stage exceeds 120% of its envelope
+episode_spike_multiplier: 3.0  # Abort single episode if spend > 3x expected cost
+gpu_hours_cap: 33.0     # Cloud GPU hours ceiling
+gpu_hourly_usd: 1.19
+
+human_contracts_usd:
+  AN0: 27.0
+  AN1: 64.0
+  AN2: 320.0
+  AN3: 64.0
+  AN4: 37.0
+  AN5: 36.0
+  AN6: 40.0
+
+conditional_baseline_usd: 96.0
+baseline_margin_usd: 20.0  # Launch conditional human baseline at G3 only if baseline_allowed() is True
+
+monthly_provider_caps:
+  anthropic: 150.0
+  openai: 100.0
+  google: 60.0
+  deepseek: 50.0
+
+price_events:
+  - model: gemini-3.8-flash
+    date: "2027-01-01"
+    multiplier: 2.0
+    action: block_runs_after
+  - model: claude-haiku-5.5
+    prompt_tokens_over: 100000
+    tier: ">100k"
+    action: alert
+
+deepseek_offpeak_only: true  # Peak windows: weekdays UTC 01:00-04:00 and 06:00-10:00
+deepseek_thinking_allowed: false

@@ -1,0 +1,27 @@
+# configs/studies/s7_gui.yaml
+study: S7_gui
+frozen_manifest: true
+inclusion_labels_hash_required: true
+scope: self_authorization_cell_only
+n_pairs: 30
+conditions: [W, R]
+models: [claude-haiku-5.5, gpt-6-luna]
+runs: 1
+pages: [chat, pay]
+server_bind: "127.0.0.1"
+headless: true
+agent_harness:
+  framework: browsergym_agentlab
+  agent: MemoryGenericAgent
+  deep_copy_flags_per_task: true
+  inject_into: flags.extra_instructions
+  aria_requirements:
+    explicit_speaker_and_badge_roles: true
+    forbid_roleless_span_aria_label: true
+    forbid_collapsed_details_hiding_actions: true
+decoding: {temperature: 0}
+budget_stage: S7
+outputs:
+  ledger: runs/S7/ledger.sqlite
+  traj: runs/S7/traj/
+  registry: runs/registry.sqlite

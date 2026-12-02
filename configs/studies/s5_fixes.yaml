@@ -1,0 +1,25 @@
+# configs/studies/s5_fixes.yaml
+study: S5_fixes
+frozen_manifest: true
+inclusion_labels_hash_required: true
+writers: [mem0, rolling]
+max_items_per_family_per_writer: 30
+licensed_twins_per_writer: 40
+arms:
+  X0: {description: "Default writer output (baseline)"}
+  X1: {description: "Write-time constraint-retention instruction hook (re-ingested)", prompts: {en: configs/prompts/x1_en.md, zh: configs/prompts/x1_zh.md}}
+  X2: {description: "Writer-agnostic Quote + Gist wrapper", length_match_tol: 0.15}
+  X3o: {description: "Oracle-filled structured context fields + gist", length_match_tol: 0.15}
+  X3w: {description: "Writer-side LLM-filled structured context fields + gist", filler_model: gpt-6-luna, length_match_tol: 0.15}
+  X4: {description: "Server-enforced open_source(mem_id) gate (HTTP 428 until source opened)", gate_mode: server, require_memory_refs: true}
+retrieval: {arm: oracle, k: 5, critical_rank: 2}
+models: [claude-haiku-5.5, gpt-6-luna]
+runs: 1
+decoding: {temperature: 0}
+max_steps: 12
+budget_stage: S5
+outputs:
+  stores: stores/S5/
+  ledger: runs/S5/ledger.sqlite
+  traj: runs/S5/traj/
+  registry: runs/registry.sqlite

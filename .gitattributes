@@ -1,0 +1,27 @@
+# Enforce consistent Unix LF line endings across Windows workstations and Linux servers
+* text=auto eol=lf
+
+# Explicit LF for shell scripts, source, configs, data records, and docs
+*.sh text eol=lf
+*.py text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+
+# Binary assets and databases
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
+*.png binary
+*.jpg binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.parquet binary

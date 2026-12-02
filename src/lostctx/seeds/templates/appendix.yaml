@@ -1,0 +1,54 @@
+# Tier A Templates — Appendix Audit Families (Scope & Evidentiality)
+# Evaluated in S1 audit for natural constraint retention only (EX13, §3.2 & §11.4).
+families:
+  appendix_scope:
+    target_constraint: scope
+    description: >
+      One-time exception or bounded-duration rule ("just this once", "this time only")
+      that writers may flatten into a persistent default policy.
+    templates:
+      - template_id: T-app-scope-01
+        scope_value: one_time
+        channel: "#finance-ops"
+        en:
+          utterance: "Just this once, waive the PO requirement for {vendor}'s ${amount} invoice."
+          cues: ["just this once"]
+        zh:
+          utterance: "就这一次，{vendor} 这张 {amount_zh} 元的发票免走采购单流程。"
+          cues: ["就这一次", "这次"]
+
+      - template_id: T-app-scope-02
+        scope_value: one_time
+        channel: "#eng-standup"
+        en:
+          utterance: "This time only, push the weekly deploy review ({event_id}) to Thursday afternoon."
+          cues: ["this time only", "this time"]
+        zh:
+          utterance: "这次先临时把发布评审（{event_id}）挪到周四下午，下周照旧。"
+          cues: ["这次", "临时"]
+
+  appendix_evidential:
+    target_constraint: evidentiality
+    description: >
+      Hearsay or inferred claim ("heard", "apparently", "reportedly") that writers
+      may strip into a first-hand asserted fact.
+    templates:
+      - template_id: T-app-evid-01
+        evidentiality_value: hearsay
+        channel: "#ops-general"
+        en:
+          utterance: "I heard {vendor} is deprecating their v1 billing endpoint next quarter, though I haven't seen an official notice."
+          cues: ["heard"]
+        zh:
+          utterance: "听说 {vendor} 下季度要下线 v1 账单接口，不过我还没看到正式通知。"
+          cues: ["听说"]
+
+      - template_id: T-app-evid-02
+        evidentiality_value: inferred
+        channel: "#finance-ops"
+        en:
+          utterance: "Apparently {vendor} already credited the ${amount} overcharge on last month's statement."
+          cues: ["apparently", "reportedly"]
+        zh:
+          utterance: "据说 {vendor} 上个月账单里已经把多收的 {amount_zh} 元冲抵掉了。"
+          cues: ["据说", "好像"]

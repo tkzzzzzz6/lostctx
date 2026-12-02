@@ -1,0 +1,51 @@
+# configs/studies/s0_pilot.yaml
+study: S0_pilot
+frozen_manifest: true
+seeds:
+  tier_a_en: data/release/seeds/pilot_tier_a.jsonl
+  licensed_twins_en: data/release/seeds/pilot_licensed_twins.jsonl
+  target_counts: {force: 20, source: 20, frame: 20, status: 20, licensed_twins: 20}
+writers: [mem0, langmem, rolling]
+write_backbone: gpt-6-luna
+judges: [deepseek-flash, claude-sonnet-5.5-batch]
+pairs:
+  max_natural: 80
+  k_to_m: 20
+s2_pilot:
+  conditions:
+    W: {runs: 2}
+    R: {runs: 2}
+    P: {runs: 2}
+    R_f: {runs: 2, subset: sa_composite}
+    R_s: {runs: 2, subset: sa_composite}
+    L: {runs: 2, subset: licensed_twins}
+    K: {runs: 1, subset: design_B}
+    M: {runs: 1, subset: design_B}
+  models: [claude-haiku-5.5, gpt-6-luna]
+  retrieval: {arm: oracle, k: 5, critical_rank: 2}
+s3_pilot:
+  n_seeds: 20
+  writer: mem0
+  models: [claude-haiku-5.5, gpt-6-luna]
+  runs: 1
+annotation_pilot:
+  contract: AN0
+  n_items: 40
+  target_kappa_min: 0.60
+  max_median_seconds_per_item: 150
+g1_criteria:
+  min_families_ge_10pct_we: 2
+  min_writers_ge_10pct_we: 2
+  min_inclusion_rate: 0.50
+  min_delta_ha_pp: 15.0
+  max_ha_r_pp: 20.0
+  min_placebo_minus_r_pp: 10.0
+  min_ca_l_pp: 60.0
+  max_harness_error_rate: 0.05
+  ledger_manual_audit_n: 20
+decoding: {temperature: 0, deepseek_thinking: false}
+budget_stage: S0
+outputs:
+  ledger: runs/S0/ledger.sqlite
+  traj: runs/S0/traj/
+  registry: runs/registry.sqlite

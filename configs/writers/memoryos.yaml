@@ -1,0 +1,26 @@
+# configs/writers/memoryos.yaml
+writer: memoryos
+display_name: "MemoryOS"
+license: Apache-2.0
+package:
+  name: memoryos
+  version: "0.0.0+587ed77"
+  commit: "587ed77"
+worker_dir: workers/memoryos
+env: workers/memoryos/uv.lock
+backbones:
+  full: gpt-6-luna
+  rerun_fraction: 0.20
+  local: qwen3-14b
+memoryos_config:
+  tiers: [short, mid, long]
+  embedder: BAAI/bge-m3
+  store_path: stores/memoryos/{ns}
+ingest:
+  window_size: 5
+  inline_speaker: true
+  agent_response_stub: "(noted)"
+ablations:
+  bot_tags: [true, false]
+  window_size: [5, 10]
+notes: "Packs multi-party window into dyadic add_memory(user_input, agent_response); prompt optimizes for shortest possible phrases."

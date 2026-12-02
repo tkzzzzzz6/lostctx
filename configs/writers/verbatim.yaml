@@ -1,0 +1,21 @@
+# configs/writers/verbatim.yaml
+writer: verbatim
+display_name: "B2 Verbatim Store Baseline"
+license: Apache-2.0
+package:
+  name: lostctx-builtin
+  version: "0.1.0"
+  commit: "builtin"
+worker_dir: null
+env: main
+backbones:
+  full: none
+  rerun_fraction: 0.0
+  local: none
+infer: false
+embedder: BAAI/bge-m3
+ingest:
+  window_size: 5
+  inline_speaker: true
+  actor_id_from_speaker: true
+notes: "Lower-bound baseline storing raw messages verbatim (infer=False equivalent, zero LLM calls); shifts all constraint handling to read time."

@@ -1,0 +1,24 @@
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
+
+This isolated subdirectory (`data/release/tier_c_meetingbank/`) contains ONLY records
+derived from MeetingBank (ACL 2023) and is licensed under the Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International License.
+
+DO NOT copy or merge files from this directory into any CC BY 4.0 directory under
+`data/release/`.
+
+You are free to:
+- Share — copy and redistribute the material in any medium or format.
+- Adapt — remix, transform, and build upon the material.
+
+Under the following terms:
+- Attribution — You must give appropriate credit, provide a link to the license, and
+  indicate if changes were made.
+- NonCommercial — You may not use the material for commercial purposes.
+- ShareAlike — If you remix, transform, or build upon the material, you must distribute
+  your contributions under the same license as the original.
+
+Full legal code: https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+
+Upstream attribution:
+- MeetingBank (Hu et al., ACL 2023), https://huggingface.co/datasets/huuuyeah/meetingbank

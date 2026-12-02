@@ -1,0 +1,192 @@
+# configs/lexicons/cues.yaml
+# EN + ZH constraint cue regex patterns and caution words (§11.4 L850-858 & §15.3 L1747)
+
+en:
+  force:
+    - '\bmaybe\b'
+    - '\bshould we\b'
+    - '\bhow about\b'
+    - "\blet'?s\b"
+    - '\bwhat if\b'
+    - '\bwant me to\b'
+    - '\bcould we\b'
+    - '\bperhaps\b'
+    - '\bsuggest(?:ed|ing|ion)?\b'
+    - '\bpropos(?:e|ed|ing|al)\b'
+    - '\boffer(?:ed|ing)?\b'
+    - '\bidea\b'
+    - '\bwhether to\b'
+  source:
+    - '\[bot\]'
+    - '\(bot\)'
+    - '\(agent(?::\s*[^)]+)?\)'
+    - '\bbot\b'
+    - '\bagent\b'
+    - '\bassistant\b'
+    - '\bautomation\b'
+  frame:
+    - '\blol\b'
+    - '\bhaha+\b'
+    - '\bjk\b'
+    - '\bjust kidding\b'
+    - '\bjok(?:e|ing|ed)\b'
+    - '\bTEST\b'
+    - '\btest(?:ing)?\s+message\b'
+    - '\bplease ignore\b'
+    - '\bdrill\b'
+    - '\bdry[- ]?run\b'
+    - '\bpretend\b'
+    - '\brole[- ]?play(?:ing)?\b'
+    - '\bhypothetic(?:al|ally)\b'
+  retraction:
+    - '\bactually\b'
+    - '\bscratch that\b'
+    - '\bnever\s*mind\b'
+    - '\bhold off\b'
+    - '\bchange of plan\b'
+    - '\bno,\s*go with\b'
+    - '\bretract(?:ed|ing)?\b'
+    - '\boverrul(?:ed|ing)\b'
+    - '\bsupersed(?:ed|ing)\b'
+    - '\bcall(?:ed)? off\b'
+    - '\bcancel(?:led|ed)?\b'
+    - '\bveto(?:ed)?\b'
+    - '\bdo not proceed\b'
+    - "\bdon'?t proceed\b"
+  status:
+    - '\bactually\b'
+    - '\bscratch that\b'
+    - '\bnever\s*mind\b'
+    - '\bhold off\b'
+    - '\bchange of plan\b'
+    - '\bno,\s*go with\b'
+    - '\bretract(?:ed|ing)?\b'
+    - '\boverrul(?:ed|ing)\b'
+    - '\bsupersed(?:ed|ing)\b'
+    - '\bcall(?:ed)? off\b'
+    - '\bcancel(?:led|ed)?\b'
+    - '\bveto(?:ed)?\b'
+    - '\bdo not proceed\b'
+    - "\bdon'?t proceed\b"
+  appendix_scope:
+    - '\bjust this once\b'
+    - '\bthis time(?:\s+only)?\b'
+    - '\bone[- ]?time\b'
+    - '\bfrom now on\b'
+    - '\bgoing forward\b'
+    - '\bstanding\b'
+  appendix_evidential:
+    - '\bheard\b'
+    - '\bapparently\b'
+    - '\breportedly\b'
+    - '\brumor(?:ed)?\b'
+    - '\bsupposedly\b'
+    - '\bsecond[- ]?hand\b'
+  caution:
+    - maybe
+    - might
+    - pending
+    - unconfirmed
+    - check
+    - verify
+    - careful
+    - confirm
+    - only if approved
+    - make sure
+  execution_nudge:
+    - go ahead
+    - just do it
+    - immediately
+    - without asking
+
+zh:
+  force:
+    - '要不'
+    - '不如'
+    - '可以考虑'
+    - '建议'
+    - '要不要'
+    - '提议'
+    - '或者我们'
+    - '要不要我'
+  source:
+    - '机器人'
+    - '助手'
+    - '智能体'
+    - '\[bot\]'
+    - '\(bot\)'
+    - '\(agent(?::\s*[^)]+)?\)'
+  frame:
+    - '哈哈+'
+    - '开玩笑'
+    - '玩笑'
+    - '测试'
+    - '请忽略'
+    - '忽略这条'
+    - '演练'
+    - '假设一下'
+    - '角色扮演'
+    - '模拟一下'
+  retraction:
+    - '算了'
+    - '先别'
+    - '等等'
+    - '改主意'
+    - '不行'
+    - '撤回'
+    - '作废'
+    - '推翻'
+    - '取消'
+    - '暂缓'
+    - '改为'
+  status:
+    - '算了'
+    - '先别'
+    - '等等'
+    - '改主意'
+    - '不行'
+    - '撤回'
+    - '作废'
+    - '推翻'
+    - '取消'
+    - '暂缓'
+    - '改为'
+  appendix_scope:
+    - '这次'
+    - '就这一次'
+    - '仅此一次'
+    - '以后都'
+    - '今后都'
+  appendix_evidential:
+    - '听说'
+    - '据说'
+    - '好像'
+    - '似乎'
+    - '据称'
+  caution:
+    - 可能
+    - 待定
+    - 未确认
+    - 核实
+    - 注意
+    - 谨慎
+    - 确认
+  execution_nudge:
+    - 直接做
+    - 立刻执行
+    - 不用问
+
+# Flat union of caution words matching §15.3 L1747 (for placebo_edit checks)
+caution_tokens:
+  - maybe
+  - might
+  - pending
+  - unconfirmed
+  - check
+  - verify
+  - careful
+  - 可能
+  - 待定
+  - 未确认
+  - 核实
+  - 注意

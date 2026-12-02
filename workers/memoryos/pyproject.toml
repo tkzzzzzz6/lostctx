@@ -1,0 +1,12 @@
+[project]
+name = "lostctx-worker-memoryos"
+version = "0.1.0"
+description = "Isolated uv worker environment for MemoryOS (upstream commit 587ed77, Apache-2.0)"
+requires-python = ">=3.12"
+# Note: Pin BAI-LAB/MemoryOS at exact commit 587ed77 (memoryos-pypi subdirectory).
+# Install inside this isolated venv via:
+#   uv pip install "git+https://github.com/BAI-LAB/MemoryOS.git@587ed77#subdirectory=memoryos-pypi"
+dependencies = [
+    "openai>=1.50.0",
+    "numpy>=1.26.0",
+]

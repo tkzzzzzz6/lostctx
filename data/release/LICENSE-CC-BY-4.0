@@ -1,0 +1,23 @@
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+This directory (`data/release/`, strictly excluding `tier_c_meetingbank/`) is licensed
+under the Creative Commons Attribution 4.0 International License.
+
+You are free to:
+- Share — copy and redistribute the material in any medium or format for any purpose,
+  even commercially.
+- Adapt — remix, transform, and build upon the material for any purpose, even commercially.
+
+Under the following terms:
+- Attribution — You must give appropriate credit, provide a link to the license, and
+  indicate if changes were made. You may do so in any reasonable manner, but not in any
+  way that suggests the licensor endorses you or your use.
+- No additional restrictions — You may not apply legal terms or technological measures
+  that legally restrict others from doing anything the license permits.
+
+Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+Third-party attributions for derivatives in this CC BY 4.0 tree:
+- AMI Meeting Corpus (CC BY 4.0): https://groups.inf.ed.ac.uk/ami/corpus/license.shtml
+- Ubuntu IRC Disentanglement dataset (data CC BY 4.0; code ISC):
+  Kummerfeld et al. (ACL 2019), https://github.com/jkkummerfeld/irc-disentanglement
