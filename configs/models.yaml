@@ -61,7 +61,7 @@ executors:
     litellm_model: openai/Qwen/Qwen3-32B-AWQ
     api_base_env: VLLM_BASE_URL
     hf_repo: Qwen/Qwen3-32B-AWQ
-    revision: "TBD_PIN_HF_COMMIT_BEFORE_S2"
+    revision: "0499c3ac83fdef8810b907a23894ba91e95eddd8"
     quantization: awq_marlin
     dtype: float16
     max_model_len: 16384
@@ -96,7 +96,7 @@ write_backbones:
     litellm_model: openai/Qwen/Qwen3-14B-FP8
     api_base_env: VLLM_BASE_URL
     hf_repo: Qwen/Qwen3-14B-FP8
-    revision: "TBD_PIN_HF_COMMIT_BEFORE_S1"
+    revision: "9a283b4a5efbc09ce247e0ae5b02b744739e525a"
     quantization: fp8
     dtype: auto
     max_model_len: 16384

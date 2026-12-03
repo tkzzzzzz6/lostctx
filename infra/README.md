@@ -139,7 +139,36 @@ If renting an A100 40 GB instance instead of an RTX 5090 or RTX 4080 32 GB:
 - `infra/a100_vllm_14b.sh` — serves `Qwen/Qwen3-14B` in `bfloat16` (16k context, prefix caching).
 - `infra/a100_vllm_32b.sh` — serves `Qwen/Qwen3-32B-AWQ` with `awq_marlin` + `float16` (16k context, prefix caching).
 
-## 8. Local FalkorDB (Graphiti Worker)
+## 8. Shared GPU Embedding Service (`BAAI/bge-m3`, FP16)
+
+Memory writers backed by `BAAI/bge-m3` (`mem0`, `graphiti`, `memoryos`) can offload embedding computation from local CPU to a shared OpenAI-compatible FP16 GPU service (`~1.2 GiB` VRAM, CLS pooling + L2 normalization, 1024-dim, `max_length=8192`) running inside the existing `${DATA_ROOT}/venvs/vllm` environment alongside vLLM:
+
+```bash
+# 1. Start vLLM with ~1.5-2.0 GiB VRAM headroom for BAAI/bge-m3 on a 32 GB GPU:
+GPU_MEMORY_UTILIZATION=0.78 bash infra/rtx4080_32g_vllm_14b_fp8.sh   # 14B-FP8 box
+# or
+GPU_MEMORY_UTILIZATION=0.80 bash infra/rtx4080_vllm_32b.sh          # 32B-AWQ box
+
+# 2. Launch the loopback-only GPU embedding server on 127.0.0.1:8001:
+bash infra/serve_bge_m3_gpu.sh
+
+# 3. Verify /health and /v1/embeddings locally on the cloud host:
+curl -s http://127.0.0.1:8001/health
+curl -s http://127.0.0.1:8001/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer EMPTY' \
+  -d '{"model":"BAAI/bge-m3","input":["hello world"]}'
+```
+
+To consume the GPU embedding service from a local workstation, forward remote `127.0.0.1:8001` over SSH (using the same SSH connection or a dedicated tunnel):
+
+```bash
+ssh -N -L 8000:127.0.0.1:8000 -L <local-emb-port>:127.0.0.1:8001 -p <ssh-port> <user>@<cloud-host>
+```
+
+Then either pass `--embedding-url http://127.0.0.1:<local-emb-port>/v1` to `scripts/run_s0_pilot.py`, or set `LOSTCTX_EMBEDDING_BASE_URL=http://127.0.0.1:<local-emb-port>/v1` (or `EMBEDDING_BASE_URL`) in `.env`. When set, `mem0`, `graphiti`, and `memoryos` route all `BAAI/bge-m3` embeddings over HTTP with zero local CPU PyTorch / `sentence-transformers` load; when unset, all workers seamlessly fall back to local CPU/GPU `SentenceTransformer`.
+
+## 9. Local FalkorDB (Graphiti Worker)
 
 Start loopback-only FalkorDB locally for the isolated Graphiti writer worker:
 
