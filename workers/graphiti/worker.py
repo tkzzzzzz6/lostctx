@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import ctypes
 import datetime as dt
 import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import socket
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import warnings
 from collections.abc import Iterable
@@ -27,8 +33,11 @@ DEFAULT_HF_MIRROR = "https://hf-mirror.com"
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_DEEPSEEK_MAX_TOKENS = 8192
+DEFAULT_VLLM_MAX_TOKENS = 4096
 
 _EMBEDDER_CACHE: dict[tuple[str, int], Any] = {}
+_REMOTE_EMBEDDER_CACHE: dict[tuple[str, str, int, str], Any] = {}
+_EMBEDDER_LOCK = threading.Lock()
 
 
 def _load_dotenv(dotenv_path: Path) -> None:
@@ -191,6 +200,18 @@ def _tcp_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
         sock.close()
 
 
+def _cuda_fp16_model_kwargs() -> dict[str, Any]:
+    """Return HF AutoModel kwargs enabling FP16 when CUDA is available (CPU-safe)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return {"dtype": "float16"}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
 def _get_sentence_transformer(model_name: str, embedding_dim: int) -> Any:
     key = (model_name, embedding_dim)
     if key in _EMBEDDER_CACHE:
@@ -198,20 +219,220 @@ def _get_sentence_transformer(model_name: str, embedding_dim: int) -> Any:
 
     from sentence_transformers import SentenceTransformer
 
+    st_kwargs: dict[str, Any] = {}
+    fp16_kwargs = _cuda_fp16_model_kwargs()
+    if fp16_kwargs:
+        st_kwargs["model_kwargs"] = fp16_kwargs
+
     cached = _is_hf_model_cached(model_name)
     if cached:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         try:
-            model = SentenceTransformer(model_name, local_files_only=True)
+            model = SentenceTransformer(model_name, local_files_only=True, **st_kwargs)
             _EMBEDDER_CACHE[key] = model
             return model
         except Exception:  # noqa: BLE001
             os.environ.pop("HF_HUB_OFFLINE", None)
 
     _ensure_hf_endpoint()
-    model = SentenceTransformer(model_name)
+    model = SentenceTransformer(model_name, **st_kwargs)
     _EMBEDDER_CACHE[key] = model
     return model
+
+
+def _is_loopback_url(base_url: str | None) -> bool:
+    url = str(base_url or "").strip().lower()
+    return (
+        url.startswith("http://127.0.0.1")
+        or url.startswith("http://localhost")
+        or url.startswith("http://[::1]")
+        or url.startswith("https://127.0.0.1")
+        or url.startswith("https://localhost")
+        or url.startswith("https://[::1]")
+    )
+
+
+def _normalize_embedding_base_url(raw_url: str | None) -> str | None:
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return None
+    if cleaned.lower().endswith("/embeddings"):
+        cleaned = cleaned[: -len("/embeddings")].rstrip("/")
+    return cleaned or None
+
+
+def _embeddings_endpoint_url(base_url: str) -> str:
+    cleaned = str(base_url).strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith("/embeddings"):
+        return cleaned
+    if not path:
+        return f"{cleaned}/v1/embeddings"
+    return f"{cleaned}/embeddings"
+
+
+def _resolve_embedding_base_url(cfg: dict[str, Any] | None = None) -> str | None:
+    """Resolve optional remote OpenAI-compatible GPU embedding server base URL."""
+    cfg_dict = cfg or {}
+    emb_cfg = cfg_dict.get("embedder") if isinstance(cfg_dict.get("embedder"), dict) else {}
+    for candidate in (
+        cfg_dict.get("embedding_base_url"),
+        emb_cfg.get("base_url") if isinstance(emb_cfg, dict) else None,
+        emb_cfg.get("openai_base_url") if isinstance(emb_cfg, dict) else None,
+        os.environ.get("LOSTCTX_EMBEDDING_BASE_URL"),
+        os.environ.get("EMBEDDING_BASE_URL"),
+    ):
+        norm = _normalize_embedding_base_url(candidate)
+        if norm:
+            return norm
+    return None
+
+
+class _RemoteOpenAIEmbeddingClient:
+    """Thread-safe pooled HTTP client for OpenAI-compatible /v1/embeddings endpoints."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model_id: str = DEFAULT_EMBEDDING_MODEL,
+        embedding_dim: int = DEFAULT_EMBEDDING_DIM,
+        api_key: str | None = None,
+        batch_size: int | None = None,
+        timeout_sec: float = 60.0,
+        max_retries: int = 3,
+    ) -> None:
+        self.base_url = _normalize_embedding_base_url(base_url) or base_url.rstrip("/")
+        self.endpoint = _embeddings_endpoint_url(self.base_url)
+        self.model_id = model_id or DEFAULT_EMBEDDING_MODEL
+        self.dim = int(embedding_dim)
+        self.api_key = (
+            api_key
+            or os.environ.get("LOSTCTX_EMBEDDING_API_KEY")
+            or os.environ.get("EMBEDDING_API_KEY")
+            or "EMPTY"
+        )
+        self.batch_size = max(
+            1,
+            int(batch_size or os.environ.get("LOSTCTX_EMBEDDING_BATCH_SIZE") or 64),
+        )
+        self.timeout_sec = float(timeout_sec)
+        self.max_retries = max(1, int(max_retries))
+        self.is_loopback = _is_loopback_url(self.base_url)
+        _ensure_loopback_no_proxy(self.base_url)
+        self._httpx_client: Any = None
+        try:
+            import httpx  # type: ignore[import-not-found]
+
+            self._httpx_client = httpx.Client(
+                timeout=httpx.Timeout(self.timeout_sec),
+                trust_env=not self.is_loopback,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        except Exception:  # noqa: BLE001
+            self._httpx_client = None
+
+    def _post_chunk(self, chunk: list[str]) -> dict[str, Any]:
+        payload = {
+            "model": self.model_id,
+            "input": chunk,
+            "encoding_format": "float",
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                if self._httpx_client is not None:
+                    resp = self._httpx_client.post(self.endpoint, json=payload, headers=headers)
+                    if resp.status_code in {429, 500, 502, 503, 504}:
+                        raise RuntimeError(f"Transient HTTP {resp.status_code} from {self.endpoint}: {resp.text[:200]}")
+                    resp.raise_for_status()
+                    data = resp.json()
+                else:
+                    body = json.dumps(payload).encode("utf-8")
+                    req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
+                    opener = (
+                        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                        if self.is_loopback
+                        else urllib.request.build_opener()
+                    )
+                    try:
+                        with opener.open(req, timeout=self.timeout_sec) as resp_obj:
+                            data = json.loads(resp_obj.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        if exc.code in {429, 500, 502, 503, 504}:
+                            raise RuntimeError(f"Transient HTTP {exc.code} from {self.endpoint}") from exc
+                        raise
+                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                    raise ValueError(f"Malformed embedding response from {self.endpoint}: missing `data` list")
+                return data
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                is_client_4xx = False
+                if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
+                    is_client_4xx = True
+                status_obj = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(status_obj, int) and 400 <= status_obj < 500 and status_obj != 429:
+                    is_client_4xx = True
+                if isinstance(exc, ValueError) or is_client_4xx or attempt + 1 >= self.max_retries:
+                    raise
+                time.sleep(0.5 * (2**attempt))
+        raise RuntimeError(f"Remote embedding request failed after retries: {last_exc}")
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        all_vecs: list[list[float]] = []
+        for start in range(0, len(texts), self.batch_size):
+            chunk = texts[start : start + self.batch_size]
+            body = self._post_chunk(chunk)
+            rows = sorted(body["data"], key=lambda item: int(item.get("index", 0)))
+            if len(rows) != len(chunk):
+                raise ValueError(
+                    f"Remote embedder returned {len(rows)} embeddings for {len(chunk)} inputs from {self.endpoint}"
+                )
+            for row_idx, item in enumerate(rows):
+                raw_vec = item.get("embedding")
+                if not isinstance(raw_vec, list) or len(raw_vec) != self.dim:
+                    got_len = len(raw_vec) if isinstance(raw_vec, list) else type(raw_vec).__name__
+                    raise ValueError(
+                        f"Remote embedder dim mismatch at index {row_idx}: expected {self.dim}, got {got_len}"
+                    )
+                vec = [float(x) for x in raw_vec]
+                if not all(math.isfinite(x) for x in vec):
+                    raise ValueError(f"Remote embedder returned non-finite float at index {row_idx}")
+                all_vecs.append(vec)
+        return all_vecs
+
+
+def _get_remote_embedding_client(
+    base_url: str,
+    model_name: str,
+    embedding_dim: int,
+    api_key: str | None = None,
+) -> _RemoteOpenAIEmbeddingClient:
+    eff_key = (
+        api_key
+        or os.environ.get("LOSTCTX_EMBEDDING_API_KEY")
+        or os.environ.get("EMBEDDING_API_KEY")
+        or "EMPTY"
+    )
+    key = (base_url, model_name, int(embedding_dim), str(eff_key))
+    with _EMBEDDER_LOCK:
+        client = _REMOTE_EMBEDDER_CACHE.get(key)
+        if client is None:
+            client = _RemoteOpenAIEmbeddingClient(
+                base_url=base_url,
+                model_id=model_name,
+                embedding_dim=embedding_dim,
+                api_key=eff_key,
+            )
+            _REMOTE_EMBEDDER_CACHE[key] = client
+        return client
 
 
 def _build_local_embedder(cfg: dict[str, Any]) -> Any:
@@ -220,6 +441,48 @@ def _build_local_embedder(cfg: dict[str, Any]) -> Any:
     emb_cfg = dict(cfg.get("embedder") or {})
     model_name = str(emb_cfg.get("model") or DEFAULT_EMBEDDING_MODEL)
     embedding_dim = int(emb_cfg.get("embedding_dim") or emb_cfg.get("embedding_dims") or DEFAULT_EMBEDDING_DIM)
+    remote_url = _resolve_embedding_base_url(cfg)
+
+    if remote_url:
+        _ensure_loopback_no_proxy(remote_url)
+        remote_client = _get_remote_embedding_client(
+            remote_url,
+            model_name,
+            embedding_dim,
+            api_key=emb_cfg.get("api_key"),
+        )
+
+        class RemoteOpenAIEmbedder(EmbedderClient):
+            def __init__(self, client: _RemoteOpenAIEmbeddingClient, model_id: str, dim: int) -> None:
+                self.config = EmbedderConfig(embedding_dim=dim)
+                self.model_id = model_id
+                self.dim = dim
+                self.base_url = client.base_url
+                self._client = client
+
+            async def create(
+                self, input_data: str | list[str] | Iterable[int] | Iterable[Iterable[int]]
+            ) -> list[float]:
+                if isinstance(input_data, str):
+                    text = input_data
+                elif isinstance(input_data, (list, tuple)):
+                    if not input_data:
+                        return [0.0] * self.dim
+                    text = str(input_data[0])
+                else:
+                    text = str(input_data)
+                if not text.strip():
+                    return [0.0] * self.dim
+                vecs = await asyncio.to_thread(self._client.embed_texts, [text])
+                return vecs[0]
+
+            async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
+                if not input_data_list:
+                    return []
+                cleaned = [str(t) if str(t).strip() else " " for t in input_data_list]
+                return await asyncio.to_thread(self._client.embed_texts, cleaned)
+
+        return RemoteOpenAIEmbedder(remote_client, model_name, embedding_dim)
 
     class SentenceTransformerEmbedder(EmbedderClient):
         def __init__(self, model_id: str, dim: int) -> None:
@@ -229,11 +492,12 @@ def _build_local_embedder(cfg: dict[str, Any]) -> Any:
             self._model = _get_sentence_transformer(model_id, dim)
 
         def _encode_sync(self, texts: list[str]) -> list[list[float]]:
-            vecs = self._model.encode(
-                texts,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
+            with _EMBEDDER_LOCK:
+                vecs = self._model.encode(
+                    texts,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
             result: list[list[float]] = []
             for row in vecs:
                 as_list = [float(x) for x in row.tolist()]
@@ -333,6 +597,47 @@ def _build_noop_clients() -> tuple[Any, Any, Any]:
     return _NoOpLLMClient(), _NoOpEmbedder(), _NoOpCrossEncoder()
 
 
+def _ensure_loopback_no_proxy(base_url: str | None) -> None:
+    """Bypass HTTP proxies for local loopback endpoints (e.g., tunneled/local vLLM)."""
+    if not base_url:
+        return
+    low = base_url.strip().lower()
+    if not (
+        low.startswith("http://127.0.0.1")
+        or low.startswith("http://localhost")
+        or low.startswith("http://[::1]")
+    ):
+        return
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    parts = [p.strip() for p in no_proxy.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in parts:
+            parts.append(host)
+    joined = ",".join(parts)
+    os.environ["NO_PROXY"] = joined
+    os.environ["no_proxy"] = joined
+
+
+def _resolve_llm_max_tokens(cfg: dict[str, Any], *, is_deepseek: bool) -> int:
+    """Resolve effective max_tokens ceiling for DeepSeek vs non-DeepSeek/vLLM endpoints."""
+    llm_cfg = dict(cfg.get("llm") or {})
+    if is_deepseek:
+        raw = llm_cfg.get("max_tokens") or cfg.get("max_tokens") or cfg.get("llm_max_tokens")
+        return min(int(raw or DEFAULT_DEEPSEEK_MAX_TOKENS), DEFAULT_DEEPSEEK_MAX_TOKENS)
+    # Non-DeepSeek (e.g., 16k vLLM Qwen3-14B-FP8): prefer explicit llm_max_tokens/max_tokens,
+    # strictly capped at <= DEFAULT_VLLM_MAX_TOKENS (4096) so graphiti-core's 16384 default
+    # or an 8192 DeepSeek preset never overflows a 16k vLLM context window (HTTP 400).
+    for candidate in (
+        cfg.get("llm_max_tokens"),
+        llm_cfg.get("llm_max_tokens"),
+        cfg.get("max_tokens"),
+        llm_cfg.get("max_tokens"),
+    ):
+        if candidate is not None and str(candidate).strip() != "":
+            return min(int(candidate), DEFAULT_VLLM_MAX_TOKENS)
+    return DEFAULT_VLLM_MAX_TOKENS
+
+
 def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
     import openai
     from graphiti_core.llm_client.config import DEFAULT_MAX_TOKENS, LLMConfig, ModelSize
@@ -340,9 +645,10 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
     from graphiti_core.llm_client.openai_generic_client import DEFAULT_MODEL, OpenAIGenericClient
 
     llm_cfg = dict(cfg.get("llm") or {})
+    decoding_cfg = dict(cfg.get("decoding") or {})
     backbone = str(llm_backbone or llm_cfg.get("model") or "deepseek/deepseek-chat").strip()
     provider = str(llm_cfg.get("provider") or "").strip().lower()
-    base_url = str(llm_cfg.get("base_url") or llm_cfg.get("api_base") or "").strip()
+    base_url = str(llm_cfg.get("base_url") or llm_cfg.get("api_base") or cfg.get("base_url") or "").strip()
 
     is_deepseek = (
         provider == "deepseek"
@@ -350,6 +656,7 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
         or backbone.startswith("deepseek-")
         or "deepseek" in base_url.lower()
     )
+    max_tokens = _resolve_llm_max_tokens(cfg, is_deepseek=is_deepseek)
 
     if is_deepseek:
         model_name = backbone.removeprefix("deepseek/") or "deepseek-chat"
@@ -363,20 +670,55 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
         if not api_key:
             raise RuntimeError("DEEPSEEK_API_KEY is not set for Graphiti DeepSeek LLM client")
         structured_output_mode = str(llm_cfg.get("structured_output_mode") or "json_object")
-        max_tokens = min(int(llm_cfg.get("max_tokens") or DEFAULT_DEEPSEEK_MAX_TOKENS), DEFAULT_DEEPSEEK_MAX_TOKENS)
+        is_qwen = False
     else:
         model_name = backbone.removeprefix("openai/") or DEFAULT_MODEL
-        base_url = base_url or os.environ.get("OPENAI_BASE_URL") or None  # type: ignore[assignment]
+        is_qwen = "qwen" in backbone.lower() or "qwen" in model_name.lower()
+        is_vllm = provider == "vllm" or is_qwen
+        base_url = (
+            base_url
+            or os.environ.get("OPENAI_BASE_URL")
+            or (os.environ.get("VLLM_BASE_URL") if is_vllm else "")
+            or None  # type: ignore[assignment]
+        )
         api_key = str(
             llm_cfg.get("api_key")
             or os.environ.get("OPENAI_API_KEY")
             or os.environ.get("VLLM_API_KEY")
-            or ""
+            or ("EMPTY" if is_vllm or base_url else "")
         ).strip()
         structured_output_mode = str(llm_cfg.get("structured_output_mode") or "json_schema")
-        max_tokens = int(llm_cfg.get("max_tokens") or DEFAULT_DEEPSEEK_MAX_TOKENS)
 
-    temperature = float(llm_cfg.get("temperature", 0.0))
+    _ensure_loopback_no_proxy(base_url)
+
+    if "temperature" in llm_cfg and llm_cfg["temperature"] is not None:
+        temperature = float(llm_cfg["temperature"])
+    elif "temperature" in decoding_cfg and decoding_cfg["temperature"] is not None:
+        temperature = float(decoding_cfg["temperature"])
+    elif "temperature" in cfg and cfg["temperature"] is not None:
+        temperature = float(cfg["temperature"])
+    else:
+        temperature = 0.0
+
+    top_p_raw = llm_cfg.get("top_p", decoding_cfg.get("top_p", cfg.get("top_p")))
+    top_k_raw = llm_cfg.get("top_k", decoding_cfg.get("top_k", cfg.get("top_k")))
+    seed_raw = llm_cfg.get("seed", decoding_cfg.get("seed", cfg.get("seed")))
+    top_p = float(top_p_raw) if top_p_raw is not None else None
+    top_k = int(top_k_raw) if top_k_raw is not None else None
+    seed = int(seed_raw) if seed_raw is not None else None
+
+    raw_extra = llm_cfg.get("extra_body") or decoding_cfg.get("extra_body") or cfg.get("extra_body")
+    base_extra_body: dict[str, Any] = copy.deepcopy(raw_extra) if isinstance(raw_extra, dict) else {}
+    if is_deepseek:
+        base_extra_body["thinking"] = {"type": "disabled"}
+    else:
+        if is_qwen or provider == "vllm":
+            ctk = dict(base_extra_body.get("chat_template_kwargs") or {})
+            ctk.setdefault("enable_thinking", False)
+            base_extra_body["chat_template_kwargs"] = ctk
+        if top_k is not None:
+            base_extra_body.setdefault("top_k", top_k)
+
     config = LLMConfig(
         api_key=api_key,
         model=model_name,
@@ -395,12 +737,19 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
                 structured_output_mode=structured_output_mode,  # type: ignore[arg-type]
             )
             self._is_deepseek = is_deepseek
+            self._is_qwen = is_qwen
+            self._max_tokens_cap = max_tokens
+            self._top_p = top_p
+            self._seed = seed
+            self._extra_body = base_extra_body
             self.usage_stats: dict[str, Any] = {
                 "calls": 0,
+                "json_errors": 0,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "cached_tokens": 0,
                 "reasoning_tokens": 0,
+                "llm_latency_sec": 0.0,
                 "models_served": [],
             }
 
@@ -413,9 +762,7 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
             *,
             model: str | None = None,
         ) -> dict[str, Any]:
-            effective_max_tokens = int(max_tokens or self.max_tokens)
-            if self._is_deepseek:
-                effective_max_tokens = min(effective_max_tokens, DEFAULT_DEEPSEEK_MAX_TOKENS)
+            effective_max_tokens = min(int(max_tokens or self._max_tokens_cap), self._max_tokens_cap)
 
             openai_messages: list[dict[str, str]] = []
             for m in messages:
@@ -433,12 +780,18 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
                 "max_tokens": effective_max_tokens,
                 "response_format": self._build_response_format(response_model),
             }
-            if self._is_deepseek:
-                create_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+            if self._top_p is not None:
+                create_kwargs["top_p"] = self._top_p
+            if self._seed is not None:
+                create_kwargs["seed"] = self._seed
+            if self._extra_body:
+                create_kwargs["extra_body"] = copy.deepcopy(self._extra_body)
+            t_llm0 = time.perf_counter()
             try:
                 response = await self.client.chat.completions.create(**create_kwargs)
             except openai.RateLimitError as exc:
                 raise RateLimitError from exc
+            call_lat = time.perf_counter() - t_llm0
 
             served_model = str(getattr(response, "model", "") or chosen_model)
             if served_model and served_model not in self.usage_stats["models_served"]:
@@ -470,6 +823,9 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
             self.usage_stats["completion_tokens"] += completion_toks
             self.usage_stats["cached_tokens"] += cached_toks
             self.usage_stats["reasoning_tokens"] += reasoning_toks
+            self.usage_stats["llm_latency_sec"] = round(
+                float(self.usage_stats["llm_latency_sec"]) + call_lat, 4
+            )
 
             if self._is_deepseek and (reasoning_toks > 0 or bool(reasoning_content)):
                 raise RuntimeError(
@@ -478,9 +834,21 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
                 )
 
             result = (getattr(msg_obj, "content", None) or "") if msg_obj is not None else ""
+            if self._is_qwen:
+                ctk = (self._extra_body or {}).get("chat_template_kwargs")
+                if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+                    if reasoning_toks > 0 or bool(reasoning_content) or result.lstrip().startswith("<think>"):
+                        raise RuntimeError(
+                            f"Qwen3 thinking/reasoning guard triggered: reasoning_tokens={reasoning_toks} "
+                            f"(model={served_model})"
+                        )
             if not result:
                 raise EmptyResponseError("LLM returned an empty response")
-            return json.loads(self._strip_code_fences(result))
+            try:
+                return json.loads(self._strip_code_fences(result))
+            except json.JSONDecodeError:
+                self.usage_stats["json_errors"] += 1
+                raise
 
     return TrackedOpenAIGenericClient()
 
@@ -923,11 +1291,155 @@ async def _aexport(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _abatch_ingest(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ingest, export (edges + summaries), and search multiple seeds in one warm-embedder process."""
+    _bootstrap_env()
+    base_cfg = dict(payload.get("cfg") or {})
+    llm_backbone = str(payload.get("llm_backbone") or base_cfg.get("llm_backbone") or "deepseek/deepseek-chat")
+    checkpoint_dir = Path(str(payload["checkpoint_dir"]))
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    jobs = list(payload.get("jobs") or [])
+    requested_workers = max(1, int(payload.get("max_workers", 2)))
+    force = bool(payload.get("force", False))
+
+    pending = [j for j in jobs if force or not (checkpoint_dir / f"{j['seed_id']}.json").is_file()]
+    skipped = len(jobs) - len(pending)
+    if not pending:
+        return {"ok": True, "writer": "graphiti", "completed": 0, "skipped": skipped, "errors": []}
+
+    # Warm local SentenceTransformer embedder once before concurrent seed tasks start,
+    # unless a remote GPU embedding endpoint is configured (zero local torch/ST load).
+    emb_cfg = dict(base_cfg.get("embedder") or {})
+    remote_emb_url = _resolve_embedding_base_url(base_cfg)
+    if remote_emb_url:
+        _ensure_loopback_no_proxy(remote_emb_url)
+        print(f"[graphiti-batch] using remote GPU embeddings: {remote_emb_url}", file=sys.stderr, flush=True)
+    else:
+        _get_sentence_transformer(
+            str(emb_cfg.get("model") or DEFAULT_EMBEDDING_MODEL),
+            int(emb_cfg.get("embedding_dim") or emb_cfg.get("embedding_dims") or DEFAULT_EMBEDDING_DIM),
+        )
+
+    driver_cfg = dict(base_cfg.get("driver") or {})
+    driver_backend = str(driver_cfg.get("backend") or "falkordb").strip().lower()
+    uses_remote_falkor = (
+        driver_backend == "falkordb"
+        and _tcp_reachable(
+            str(driver_cfg.get("host") or os.environ.get("FALKORDB_HOST") or "127.0.0.1"),
+            int(driver_cfg.get("port") or os.environ.get("FALKORDB_PORT") or 6379),
+        )
+    )
+    # Cap simultaneous embedded Kuzu DB instances conservatively to keep buffer-pool memory stable.
+    eff_workers = requested_workers if uses_remote_falkor else min(requested_workers, 2)
+    sem = asyncio.Semaphore(max(1, eff_workers))
+
+    completed = 0
+    errors: list[dict[str, str]] = []
+
+    async def _run_one(job: dict[str, Any]) -> None:
+        nonlocal completed
+        seed_id = str(job["seed_id"])
+        ns = str(job["namespace"])
+        ckpt = checkpoint_dir / f"{seed_id}.json"
+        job_cfg = copy.deepcopy(base_cfg)
+        async with sem:
+            try:
+                t_seed0 = time.perf_counter()
+                t_ing0 = time.perf_counter()
+                ing_res = await _aingest(
+                    {
+                        "cfg": job_cfg,
+                        "llm_backbone": llm_backbone,
+                        "namespace": ns,
+                        "windows": job["windows"],
+                    }
+                )
+                ingest_sec = time.perf_counter() - t_ing0
+                t_exp0 = time.perf_counter()
+                exp_res = await _aexport(
+                    {
+                        "cfg": job_cfg,
+                        "llm_backbone": llm_backbone,
+                        "namespace": ns,
+                    }
+                )
+                export_sec = time.perf_counter() - t_exp0
+                search_hits: list[dict[str, Any]] = []
+                search_sec = 0.0
+                if job.get("search_query"):
+                    t_s0 = time.perf_counter()
+                    s_res = await _asearch(
+                        {
+                            "cfg": job_cfg,
+                            "llm_backbone": llm_backbone,
+                            "namespace": ns,
+                            "query": str(job["search_query"]),
+                            "k": int(job.get("search_k", 5)),
+                        }
+                    )
+                    search_sec = time.perf_counter() - t_s0
+                    search_hits = list(s_res.get("items") or [])
+                elapsed_sec = time.perf_counter() - t_seed0
+                usage_dict = dict(ing_res.get("llm_usage") or {})
+                # Note: Graphiti may issue concurrent coroutines within a seed, so summed call time can exceed wall time.
+                raw_llm_lat = float(usage_dict.get("llm_latency_sec", 0.0) or 0.0)
+                llm_lat = min(raw_llm_lat, ingest_sec)
+                record = {
+                    "seed_id": seed_id,
+                    "namespace": ns,
+                    "writer": "graphiti",
+                    "llm_backbone": llm_backbone,
+                    "graph_backend": ing_res.get("graph_backend"),
+                    "fallback_reason": ing_res.get("fallback_reason"),
+                    "ingested_windows": ing_res.get("ingested_windows", 0),
+                    "invalidated_edges_seen": ing_res.get("invalidated_edges_seen", 0),
+                    "edges_count": exp_res.get("edges_count", 0),
+                    "summaries_count": exp_res.get("summaries_count", 0),
+                    "usage": usage_dict,
+                    "elapsed_sec": round(elapsed_sec, 4),
+                    "llm_latency_sec": round(llm_lat, 4),
+                    "local_overhead_sec": round(max(0.0, elapsed_sec - llm_lat), 4),
+                    "timing": {
+                        "ingest_sec": round(ingest_sec, 4),
+                        "export_sec": round(export_sec, 4),
+                        "search_sec": round(search_sec, 4),
+                        "summed_llm_call_sec": round(raw_llm_lat, 4),
+                        "ingest_local_sec": round(max(0.0, ingest_sec - llm_lat), 4),
+                    },
+                    "items": exp_res.get("items") or [],
+                    "search_query": job.get("search_query"),
+                    "search_top_k": search_hits,
+                }
+                ckpt.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                completed += 1
+                print(
+                    f"[graphiti-batch] {skipped + completed}/{len(jobs)} {seed_id}: "
+                    f"{len(record['items'])} items ({record['edges_count']}e/{record['summaries_count']}s), "
+                    f"{len(search_hits)} hits",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+                errors.append({"seed_id": seed_id, "error": err})
+                print(f"[graphiti-batch] ERROR {seed_id}: {err}", file=sys.stderr, flush=True)
+
+    await asyncio.gather(*(_run_one(j) for j in pending))
+
+    return {
+        "ok": len(errors) == 0,
+        "writer": "graphiti",
+        "completed": completed,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     # Keep noisy graphiti INFO logs off stdout (stdout is reserved for JSON when --output is omitted)
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
     parser = argparse.ArgumentParser(description="Isolated Graphiti worker (graphiti-core==0.31.1)")
-    parser.add_argument("command", choices=["ingest", "search", "export"])
+    parser.add_argument("command", choices=["ingest", "search", "export", "batch_ingest"])
     parser.add_argument("--input", dest="input_path", default=None)
     parser.add_argument("--output", dest="output_path", default=None)
     args = parser.parse_args(argv)
@@ -938,6 +1450,7 @@ def main(argv: list[str] | None = None) -> int:
             "ingest": _aingest,
             "search": _asearch,
             "export": _aexport,
+            "batch_ingest": _abatch_ingest,
         }
         response = asyncio.run(handlers[args.command](payload))
         _write_response(response, args.output_path)

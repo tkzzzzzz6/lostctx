@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import time
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -176,6 +177,25 @@ def _parse_backbone(llm_backbone: str) -> tuple[str | None, str]:
     return None, raw
 
 
+def _ensure_loopback_no_proxy(base_url: str | None) -> None:
+    """Ensure local/tunneled OpenAI-compatible vLLM endpoints bypass ambient HTTP proxies."""
+    url = str(base_url or "").strip().lower()
+    if not (
+        url.startswith("http://127.0.0.1")
+        or url.startswith("http://localhost")
+        or url.startswith("http://[::1]")
+    ):
+        return
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    parts = [p.strip() for p in no_proxy.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in parts:
+            parts.append(host)
+    joined = ",".join(parts)
+    os.environ["NO_PROXY"] = joined
+    os.environ["no_proxy"] = joined
+
+
 def _build_chat_model(cfg: dict[str, Any], llm_backbone: str) -> Any:
     """Construct a BaseChatModel (or LangChain model string) compatible with create_memory_manager.
 
@@ -281,6 +301,7 @@ def _build_chat_model(cfg: dict[str, Any], llm_backbone: str) -> Any:
                 )
             )
 
+        _ensure_loopback_no_proxy(eff_base_url)
         kwargs: dict[str, Any] = {"model": eff_model}
         if eff_base_url:
             kwargs["base_url"] = eff_base_url
@@ -292,6 +313,10 @@ def _build_chat_model(cfg: dict[str, Any], llm_backbone: str) -> Any:
         eff_extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
         if is_deepseek:
             eff_extra_body.setdefault("thinking", {"type": "disabled"})
+        elif "qwen" in eff_model.lower():
+            ctk = dict(eff_extra_body.get("chat_template_kwargs") or {})
+            ctk.setdefault("enable_thinking", False)
+            eff_extra_body["chat_template_kwargs"] = ctk
         if eff_extra_body:
             kwargs["extra_body"] = eff_extra_body
         if timeout is not None:
@@ -320,9 +345,23 @@ def handle_ingest(payload: dict[str, Any]) -> dict[str, Any]:
             self.cached_tokens = 0
             self.reasoning_tokens = 0
             self.llm_calls = 0
+            self.llm_latency_sec = 0.0
+            self._call_starts: dict[str, float] = {}
             self.model_versions: list[str] = []
 
-        def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        def on_llm_start(self, serialized: Any, prompts: Any, *, run_id: Any = None, **kwargs: Any) -> None:  # noqa: ARG002
+            key = str(run_id) if run_id is not None else "__default__"
+            self._call_starts[key] = time.perf_counter()
+
+        def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id: Any = None, **kwargs: Any) -> None:  # noqa: ARG002
+            key = str(run_id) if run_id is not None else "__default__"
+            self._call_starts[key] = time.perf_counter()
+
+        def on_llm_end(self, response: Any, *, run_id: Any = None, **kwargs: Any) -> None:  # noqa: ARG002
+            key = str(run_id) if run_id is not None else "__default__"
+            t_start = self._call_starts.pop(key, None)
+            if t_start is not None:
+                self.llm_latency_sec += max(0.0, time.perf_counter() - t_start)
             self.llm_calls += 1
             llm_out = getattr(response, "llm_output", None) or {}
             model_name = llm_out.get("model_name") or llm_out.get("model")
@@ -362,6 +401,7 @@ def handle_ingest(payload: dict[str, Any]) -> dict[str, Any]:
                 "completion_tokens": self.completion_tokens,
                 "cached_tokens": self.cached_tokens,
                 "reasoning_tokens": self.reasoning_tokens,
+                "llm_latency_sec": round(self.llm_latency_sec, 4),
                 "model_versions": list(self.model_versions),
             }
 
@@ -443,8 +483,14 @@ def handle_ingest(payload: dict[str, Any]) -> dict[str, Any]:
             }
         ingested += 1
 
-    _save_store(store_file, list(by_id.values()))
     usage_dict = usage_tracker.to_dict()
+    low_bb = str(llm_backbone or "").lower()
+    if ("deepseek" in low_bb or "qwen" in low_bb) and int(usage_dict.get("reasoning_tokens", 0)) > 0:
+        raise RuntimeError(
+            f"Thinking guard triggered in LangMem: reasoning_tokens={usage_dict['reasoning_tokens']} "
+            f"(backbone={llm_backbone})"
+        )
+    _save_store(store_file, list(by_id.values()))
     usage_path = cfg.get("usage_path")
     if usage_path:
         up = Path(str(usage_path).replace("{ns}", namespace))
@@ -477,9 +523,97 @@ def handle_export(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "writer": "langmem", "items": items}
 
 
+def handle_batch_ingest(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ingest, export, and optionally search multiple seeds concurrently in one LangMem process."""
+    import concurrent.futures
+    import threading
+
+    base_cfg = dict(payload.get("cfg") or {})
+    llm_backbone = str(payload.get("llm_backbone", ""))
+    checkpoint_dir = Path(str(payload["checkpoint_dir"]))
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    jobs = list(payload.get("jobs") or [])
+    max_workers = max(1, int(payload.get("max_workers", 6)))
+    force = bool(payload.get("force", False))
+
+    pending = [j for j in jobs if force or not (checkpoint_dir / f"{j['seed_id']}.json").is_file()]
+    skipped = len(jobs) - len(pending)
+    completed = 0
+    errors: list[dict[str, str]] = []
+    prog_lock = threading.Lock()
+
+    def _run_one(job: dict[str, Any]) -> tuple[str, int, str | None]:
+        seed_id = str(job["seed_id"])
+        ns = str(job["namespace"])
+        ckpt = checkpoint_dir / f"{seed_id}.json"
+        try:
+            t_seed0 = time.perf_counter()
+            t_ing0 = time.perf_counter()
+            ing_res = handle_ingest(
+                {"cfg": base_cfg, "llm_backbone": llm_backbone, "namespace": ns, "windows": job["windows"]}
+            )
+            ingest_sec = time.perf_counter() - t_ing0
+            t_exp0 = time.perf_counter()
+            exp_res = handle_export({"cfg": base_cfg, "llm_backbone": llm_backbone, "namespace": ns})
+            export_sec = time.perf_counter() - t_exp0
+            search_hits: list[dict[str, Any]] = []
+            search_sec = 0.0
+            if job.get("search_query"):
+                t_s0 = time.perf_counter()
+                s_res = handle_search(
+                    {
+                        "cfg": base_cfg,
+                        "namespace": ns,
+                        "query": str(job["search_query"]),
+                        "k": int(job.get("search_k", 5)),
+                    }
+                )
+                search_sec = time.perf_counter() - t_s0
+                search_hits = list(s_res.get("items") or [])
+            elapsed_sec = time.perf_counter() - t_seed0
+            usage_dict = dict(ing_res.get("usage") or {})
+            llm_lat = min(float(usage_dict.get("llm_latency_sec", 0.0) or 0.0), ingest_sec)
+            record = {
+                "seed_id": seed_id,
+                "namespace": ns,
+                "writer": "langmem",
+                "llm_backbone": llm_backbone,
+                "ingested_windows": ing_res.get("ingested_windows", 0),
+                "usage": usage_dict,
+                "elapsed_sec": round(elapsed_sec, 4),
+                "llm_latency_sec": round(llm_lat, 4),
+                "local_overhead_sec": round(max(0.0, elapsed_sec - llm_lat), 4),
+                "timing": {
+                    "ingest_sec": round(ingest_sec, 4),
+                    "export_sec": round(export_sec, 4),
+                    "search_sec": round(search_sec, 4),
+                    "ingest_local_sec": round(max(0.0, ingest_sec - llm_lat), 4),
+                },
+                "items": exp_res.get("items") or [],
+                "search_query": job.get("search_query"),
+                "search_top_k": search_hits,
+            }
+            ckpt.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            return seed_id, len(record["items"]), None
+        except Exception as exc:  # noqa: BLE001
+            return seed_id, 0, f"{type(exc).__name__}: {exc}"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for sid, n_it, err in pool.map(_run_one, pending):
+            with prog_lock:
+                if err:
+                    errors.append({"seed_id": sid, "error": err})
+                    print(f"[langmem-batch] ERROR {sid}: {err}", file=sys.stderr, flush=True)
+                else:
+                    completed += 1
+                    print(f"[langmem-batch] {skipped+completed}/{len(jobs)} {sid}: {n_it} items", file=sys.stderr, flush=True)
+
+    return {"ok": len(errors) == 0, "writer": "langmem", "completed": completed, "skipped": skipped, "errors": errors}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Isolated LangMem worker (langmem==0.0.30)")
-    parser.add_argument("command", choices=["ingest", "search", "export"])
+    parser.add_argument("command", choices=["ingest", "search", "export", "batch_ingest"])
     parser.add_argument("--input", dest="input_path", default=None)
     parser.add_argument("--output", dest="output_path", default=None)
     args = parser.parse_args(argv)
@@ -490,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
             "ingest": handle_ingest,
             "search": handle_search,
             "export": handle_export,
+            "batch_ingest": handle_batch_ingest,
         }
         response = handlers[args.command](payload)
         _write_response(response, args.output_path)

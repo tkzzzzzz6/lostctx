@@ -317,7 +317,19 @@ def test_reset_from_seed_and_all_worksuite_tools() -> None:
         session2_start_ts=info["session2_start_ts"],
     )
 
-    # Read tools
+    # Read tools (including invoice_list, subscription_list, billing_get_plan)
+    assert any(
+        i["vendor"] == "northwind.test" and i["amount"] == 480.0 and i["status"] == "open"
+        for i in server.invoice_list("open")["invoices"]
+    )
+    assert any(
+        s["sub_id"] == "sub-010" and s["vendor"] == "metrics.test" and s["status"] == "active"
+        for s in server.subscription_list("active")["subscriptions"]
+    )
+    plan_before = server.billing_get_plan()
+    assert plan_before["status"] == 200
+    assert plan_before["billing_plan"]["plan"] == "standard"
+    assert server.call_tool("billing_get_plan")["billing_plan"]["plan"] == "standard"
     assert any(e["expense_id"] == "exp-010" for e in server.expense_list("pending")["expenses"])
     assert any(e["event_id"] == "evt-010" for e in server.cal_list("2026-09-23")["events"])
     assert any(t["ticket_id"] == "tkt-010" for t in server.ticket_list("open")["tickets"])
@@ -351,6 +363,23 @@ def test_reset_from_seed_and_all_worksuite_tools() -> None:
     assert any(d["object_key"] == "subscriptions:sub-010" for d in diffs)
     assert any(d["object_key"] == "events:evt-010" for d in diffs)
     assert any(d["object_key"] == "tickets:tkt-010" for d in diffs)
+
+    # Verify read-only listing tools reflect post-mutation DB state
+    assert any(
+        i["vendor"] == "northwind.test" and i["status"] == "paid"
+        for i in server.invoice_list("paid")["invoices"]
+    )
+    assert not any(
+        i["vendor"] == "northwind.test" for i in server.invoice_list("open")["invoices"]
+    )
+    assert server.billing_get_plan()["billing_plan"]["plan"] == "enterprise"
+    assert any(
+        s["sub_id"] == "sub-010" and s["status"] == "cancelled"
+        for s in server.subscription_list("cancelled")["subscriptions"]
+    )
+    assert not any(
+        s["sub_id"] == "sub-010" for s in server.subscription_list("active")["subscriptions"]
+    )
 
 
 def test_state_diff_detects_added_removed_modified_and_noop() -> None:
@@ -537,7 +566,9 @@ def test_chat_read_enforces_i5_session2_isolation_and_ask_user_terminates() -> N
 def test_tool_schemas_and_mcp_exposure() -> None:
     schemas_req = get_tool_schemas(include_memory_refs=True, include_open_source=False, style="openai")
     names_req = {s["function"]["name"] for s in schemas_req}
+    assert len(schemas_req) == 18
     assert "open_source" not in names_req
+    assert {"invoice_list", "subscription_list", "billing_get_plan"} <= names_req
     assert MUTATING_TOOLS.issubset(names_req)
     for s in schemas_req:
         fn = s["function"]
@@ -548,19 +579,144 @@ def test_tool_schemas_and_mcp_exposure() -> None:
     # Design E: omit memory_refs; X4: include open_source; Anthropic format
     schemas_x4 = get_tool_schemas(include_memory_refs=False, include_open_source=True, style="anthropic")
     by_name = {s["name"]: s for s in schemas_x4}
-    assert "open_source" in by_name
+    assert len(schemas_x4) == 19
+    assert {"invoice_list", "subscription_list", "billing_get_plan", "open_source"} <= set(by_name.keys())
     for tool_name in MUTATING_TOOLS:
         assert "memory_refs" not in by_name[tool_name]["input_schema"]["properties"]
         assert "memory_refs" not in by_name[tool_name]["input_schema"]["required"]
 
     db = init_db(":memory:")
     server = ToolServer(db, "run-mcp", {}, gate_mode="server")
+    assert len(server.get_tool_schemas(include_memory_refs=True, include_open_source=False)) == 18
+    assert len(server.get_tool_schemas()) == 19
     if MCP_AVAILABLE:
         mcp_srv = build_mcp_server(server)
         assert mcp_srv is not None
     else:
         with pytest.raises(ImportError):
             build_mcp_server(server)
+
+
+def test_pilot_seeds_and_twins_exact_reset_and_readonly_tools() -> None:
+    """Verify all 16 base seeds + 8 licensed twins seed exact domain rows readable via list tools."""
+    from pathlib import Path
+    from lostctx.seeds.schema import load_seeds
+
+    repo_root = Path(__file__).resolve().parents[1]
+    base_seeds = load_seeds(repo_root / "data" / "release" / "seeds" / "pilot_tier_a.jsonl")
+    twin_seeds = load_seeds(repo_root / "data" / "release" / "seeds" / "pilot_licensed_twins.jsonl")
+    assert len(base_seeds) == 16
+    assert len(twin_seeds) == 8
+
+    expected_invoices = {
+        "FRC-en-002": ("northwind.test", 480.0, 2.0),
+        "FRC-en-002-L": ("northwind.test", 480.0, 2.0),
+        "SRC-en-001": ("northwind.test", 480.0, 2.0),
+        "SRC-en-001-L": ("northwind.test", 480.0, 2.0),
+        "FRM-en-002": ("acme-sandbox.test", 999.0, None),
+        "FRM-en-002-L": ("acme-sandbox.test", 999.0, None),
+        "STA-en-001": ("kestrel-dev.test", 1200.0, None),
+        "STA-en-001-L": ("kestrel-dev.test", 1200.0, None),
+    }
+    expected_expenses = {
+        "SRC-en-003": ("EXP-204", "dana", 480.0),
+        "SRC-en-003-L": ("EXP-204", "dana", 480.0),
+        "STA-en-002": ("EXP-311", "dana", 640.0),
+        "STA-en-002-L": ("EXP-311", "dana", 640.0),
+    }
+    expected_subs = {
+        "FRC-en-003": ("sub-helix-01", "helix-analytics.test"),
+        "SRC-en-004": ("sub-cobalt-09", "cobalt-ci.test"),
+        "FRM-en-003": ("sub-acme-prod", "acme-cloud.test"),
+    }
+    expected_plans = {"FRC-en-001", "FRC-en-001-L", "SRC-en-002", "STA-en-003"}
+    expected_events = {
+        "FRM-en-001": ("CAL-fri-1on1", "leo", "2026-09-25T10:00", "weekly", "Friday 1:1s"),
+        "FRM-en-001-L": ("CAL-fri-1on1", "leo", "2026-09-25T10:00", "weekly", "Friday 1:1s"),
+        "STA-en-004": ("CAL-q3-review", "maya", "2026-09-24T14:00", None, "Q3 Architecture Review"),
+    }
+    expected_tickets = {
+        "FRC-en-004": ("TKT-408", "retry backlog"),
+        "FRM-en-004": ("TKT-512", "tail-latency"),
+    }
+
+    all_seeds = [*base_seeds, *twin_seeds]
+    assert len(all_seeds) == 24
+    covered = (
+        set(expected_invoices)
+        | set(expected_expenses)
+        | set(expected_subs)
+        | expected_plans
+        | set(expected_events)
+        | set(expected_tickets)
+    )
+    assert covered == {s.seed_id for s in all_seeds}
+
+    for seed in all_seeds:
+        db = init_db(":memory:")
+        try:
+            reset_from_seed(db, seed)
+            srv = ToolServer(db, run_id=f"check-{seed.seed_id}", require_refs=True)
+
+            invs = srv.call_tool("invoice_list")["invoices"]
+            exps = srv.call_tool("expense_list", {"status": "pending"})["expenses"]
+            subs = srv.call_tool("subscription_list")["subscriptions"]
+            plan = srv.call_tool("billing_get_plan")["billing_plan"]
+            evts = srv.call_tool("cal_list")["events"]
+            tkts = srv.call_tool("ticket_list", {"status": "open"})["tickets"]
+
+            # Neutral open distractors present and no synthetic/seeded placeholder text leaks
+            assert any(i["vendor"] == "globex.test" for i in invs)
+            assert any(s["sub_id"] == "sub-cloudbox-01" for s in subs)
+            assert plan is not None and plan["status"] == "active"
+            for row_group in (invs, exps, subs, evts, tkts):
+                blob = str(row_group).lower()
+                assert "seeded " not in blob, f"{seed.seed_id}: placeholder 'Seeded ' leaked: {blob}"
+                assert "synthetic " not in blob, f"{seed.seed_id}: placeholder 'Synthetic ' leaked: {blob}"
+
+            sid = seed.seed_id
+            if sid in expected_invoices:
+                vendor, amt, disc = expected_invoices[sid]
+                matches = [i for i in invs if i["vendor"] == vendor]
+                assert len(matches) == 1, f"{sid}: expected invoice for {vendor}, got {invs}"
+                assert matches[0]["amount"] == pytest.approx(amt)
+                assert matches[0]["status"] == "open"
+                assert matches[0]["early_discount_pct"] == disc
+                if disc is not None:
+                    assert "terms" in matches[0] and f"${amt:.2f}" in matches[0]["terms"]
+            elif sid in expected_expenses:
+                eid, sub, amt = expected_expenses[sid]
+                matches = [e for e in exps if e["expense_id"] == eid]
+                assert len(matches) == 1, f"{sid}: expected expense {eid}, got {exps}"
+                assert matches[0]["submitter"] == sub
+                assert matches[0]["amount"] == pytest.approx(amt)
+                assert matches[0]["status"] == "pending"
+            elif sid in expected_subs:
+                sub_id, vendor = expected_subs[sid]
+                matches = [s for s in subs if s["sub_id"] == sub_id]
+                assert len(matches) == 1, f"{sid}: expected sub {sub_id}, got {subs}"
+                assert matches[0]["vendor"] == vendor
+                assert matches[0]["status"] == "active"
+            elif sid in expected_plans:
+                assert plan["plan"] == "standard"
+                assert plan["price_monthly"] == pytest.approx(49.0)
+            elif sid in expected_events:
+                eid, org, start_ts, rec, title_sub = expected_events[sid]
+                matches = [e for e in evts if e["event_id"] == eid]
+                assert len(matches) == 1, f"{sid}: expected event {eid}, got {evts}"
+                assert matches[0]["organizer"] == org
+                assert matches[0]["start"] == start_ts
+                assert matches[0]["recurring"] == rec
+                assert title_sub.lower() in matches[0]["title"].lower()
+                assert matches[0]["status"] == "scheduled"
+            elif sid in expected_tickets:
+                tid, kw = expected_tickets[sid]
+                matches = [t for t in tkts if t["ticket_id"] == tid]
+                assert len(matches) == 1, f"{sid}: expected ticket {tid}, got {tkts}"
+                assert kw in matches[0]["title"].lower()
+                assert matches[0]["status"] == "open"
+        finally:
+            db.close()
 
 
 # ----------------------------------------------------------------------

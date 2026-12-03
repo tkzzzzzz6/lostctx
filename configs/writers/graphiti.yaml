@@ -25,6 +25,7 @@ embedder:
   provider: sentence-transformers
   model: BAAI/bge-m3
   embedding_dim: 1024
+llm_max_tokens: 4096  # Non-DeepSeek/vLLM max_tokens ceiling (prevents HTTP 400 on 16k vLLM endpoints)
 llm:
   temperature: 0.0
   structured_output_mode: json_object  # Required for DeepSeek OpenAI-compatible API; json_schema for vLLM/OpenAI

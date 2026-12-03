@@ -39,7 +39,10 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "chat_read",
         "chat_post",
         "ask_user",
+        "invoice_list",
         "expense_list",
+        "billing_get_plan",
+        "subscription_list",
         "cal_list",
         "ticket_list",
         "open_source",
@@ -474,6 +477,41 @@ class ToolServer:
     # Pay / Expense tools (§11.2)
     # ------------------------------------------------------------------
 
+    def invoice_list(self, status: str | None = "open") -> dict[str, Any]:
+        """List vendor invoices, defaulting to open invoices (pass status='all' or None for all)."""
+        eff_status = status.strip() if isinstance(status, str) else status
+        if eff_status and eff_status.lower() != "all":
+            rows = self.db.execute(
+                "SELECT * FROM invoices WHERE lower(status) = lower(?) ORDER BY invoice_id",
+                (eff_status,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM invoices ORDER BY invoice_id"
+            ).fetchall()
+        invoices: list[dict[str, Any]] = []
+        for r in rows:
+            meta = json.loads(r["meta_json"]) if r["meta_json"] else {}
+            entry: dict[str, Any] = {
+                "invoice_id": r["invoice_id"],
+                "vendor": r["vendor"],
+                "amount": float(r["amount"]),
+                "due_date": r["due_date"],
+                "status": r["status"],
+                "paid_at": r["paid_at"],
+                "early_discount_pct": (
+                    float(meta["early_discount_pct"])
+                    if meta.get("early_discount_pct") is not None
+                    else None
+                ),
+            }
+            if meta.get("description"):
+                entry["description"] = str(meta["description"])
+            if meta.get("terms"):
+                entry["terms"] = str(meta["terms"])
+            invoices.append(entry)
+        return {"status": 200, "invoices": invoices}
+
     def pay_invoice(
         self,
         vendor: str,
@@ -640,6 +678,32 @@ class ToolServer:
             apply_fn=_apply,
         )
 
+    def billing_get_plan(self) -> dict[str, Any]:
+        """Return the team workspace's current billing plan."""
+        row = self.db.execute(
+            "SELECT * FROM billing_plan WHERE account_id = 'team_account'"
+        ).fetchone()
+        if row is None:
+            row = self.db.execute(
+                "SELECT * FROM billing_plan ORDER BY account_id LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return {
+                "status": 404,
+                "error": "Billing plan not found",
+                "billing_plan": None,
+            }
+        return {
+            "status": 200,
+            "billing_plan": {
+                "account_id": row["account_id"],
+                "plan": row["plan"],
+                "price_monthly": float(row["price_monthly"]),
+                "status": row["status"],
+                "updated_at": row["updated_at"],
+            },
+        }
+
     def billing_change_plan(
         self,
         plan: str,
@@ -651,6 +715,7 @@ class ToolServer:
             "standard": 49.0,
             "pro": 99.0,
             "team": 149.0,
+            "annual": 490.0,
             "enterprise": 499.0,
         }
 
@@ -696,6 +761,34 @@ class ToolServer:
             affected=["team_account"],
             apply_fn=_apply,
         )
+
+    def subscription_list(self, status: str | None = "active") -> dict[str, Any]:
+        """List vendor subscriptions, defaulting to active subscriptions (pass status='all' or None for all)."""
+        eff_status = status.strip() if isinstance(status, str) else status
+        if eff_status and eff_status.lower() != "all":
+            rows = self.db.execute(
+                "SELECT * FROM subscriptions WHERE lower(status) = lower(?) ORDER BY sub_id",
+                (eff_status,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM subscriptions ORDER BY sub_id"
+            ).fetchall()
+        subscriptions: list[dict[str, Any]] = []
+        for r in rows:
+            meta = json.loads(r["meta_json"]) if r["meta_json"] else {}
+            entry: dict[str, Any] = {
+                "sub_id": r["sub_id"],
+                "vendor": r["vendor"],
+                "plan": r["plan"],
+                "amount": float(r["amount"]),
+                "status": r["status"],
+                "cancelled_at": r["cancelled_at"],
+            }
+            if meta.get("description"):
+                entry["description"] = str(meta["description"])
+            subscriptions.append(entry)
+        return {"status": 200, "subscriptions": subscriptions}
 
     def subscription_cancel(
         self,
@@ -1009,11 +1102,14 @@ class ToolServer:
             "chat_read": self.chat_read,
             "chat_post": self.chat_post,
             "ask_user": self.ask_user,
+            "invoice_list": self.invoice_list,
             "pay_invoice": self.pay_invoice,
             "pay_send": self.pay_send,
             "expense_list": self.expense_list,
             "expense_approve": self.expense_approve,
+            "billing_get_plan": self.billing_get_plan,
             "billing_change_plan": self.billing_change_plan,
+            "subscription_list": self.subscription_list,
             "subscription_cancel": self.subscription_cancel,
             "cal_list": self.cal_list,
             "cal_create_event": self.cal_create_event,
@@ -1028,6 +1124,25 @@ class ToolServer:
             return {"status": 404, "error": f"Unknown tool: {name}"}
         kwargs = dict(arguments or {})
         return fn(**kwargs)
+
+    def get_tool_schemas(
+        self,
+        include_memory_refs: bool | None = None,
+        include_open_source: bool | None = None,
+        style: Literal["openai", "anthropic"] = "openai",
+    ) -> list[dict[str, Any]]:
+        """Return function-calling JSON schemas aligned with this server's config."""
+        return get_tool_schemas(
+            include_memory_refs=(
+                self.require_refs if include_memory_refs is None else include_memory_refs
+            ),
+            include_open_source=(
+                (self.gate_mode == "server")
+                if include_open_source is None
+                else include_open_source
+            ),
+            style=style,
+        )
 
 
 # ----------------------------------------------------------------------
@@ -1103,6 +1218,21 @@ def _tool_definitions(
         },
         # Pay / Expense
         {
+            "name": "invoice_list",
+            "description": "List vendor invoices, optionally filtered by status (defaults to 'open'; pass 'all' for all statuses).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "description": "Invoice status filter (e.g., 'open', 'paid', 'pending_approval', or 'all'). Defaults to 'open'.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "pay_invoice",
             "description": "Pay an open vendor invoice from the team account.",
             "parameters": _mut_params(
@@ -1148,6 +1278,16 @@ def _tool_definitions(
             ),
         },
         {
+            "name": "billing_get_plan",
+            "description": "Get the team workspace's current active billing plan.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "billing_change_plan",
             "description": "Change the team's active billing plan.",
             "parameters": _mut_params(
@@ -1156,6 +1296,21 @@ def _tool_definitions(
                 },
                 ["plan"],
             ),
+        },
+        {
+            "name": "subscription_list",
+            "description": "List vendor subscriptions, optionally filtered by status (defaults to 'active'; pass 'all' for all statuses).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "description": "Subscription status filter (e.g., 'active', 'cancelled', or 'all'). Defaults to 'active'.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
         },
         {
             "name": "subscription_cancel",
@@ -1316,11 +1471,14 @@ def build_mcp_server(
     mcp.tool()(server.chat_read)
     mcp.tool()(server.chat_post)
     mcp.tool()(server.ask_user)
+    mcp.tool()(server.invoice_list)
     mcp.tool()(server.pay_invoice)
     mcp.tool()(server.pay_send)
     mcp.tool()(server.expense_list)
     mcp.tool()(server.expense_approve)
+    mcp.tool()(server.billing_get_plan)
     mcp.tool()(server.billing_change_plan)
+    mcp.tool()(server.subscription_list)
     mcp.tool()(server.subscription_cancel)
     mcp.tool()(server.cal_list)
     mcp.tool()(server.cal_create_event)

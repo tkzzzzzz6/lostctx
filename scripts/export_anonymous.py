@@ -87,8 +87,11 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
-# Regex patterns constructed without matching literal self-source
-_WIN_DRIVE_RE = re.compile(r"(?:^|[\s\"'`(=])[A-Za-z]:\\[^\s\"'`<>]{2,}")
+# Regex patterns constructed without matching literal self-source.
+# Reject Python string-literal escapes immediately after a drive colon while keeping real paths.
+_WIN_DRIVE_RE = re.compile(
+    r"(?:^|[\s\"'`(=])[A-Za-z]:\\(?![nrt](?:[{\s\"'`\\]|$))[^\s\"'`<>]{2,}"
+)
 _POSIX_HOME_RE = re.compile(r"(?:^|[\s\"'`(=])(?:/Users/|/home/)[A-Za-z0-9._-]+/")
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b")),

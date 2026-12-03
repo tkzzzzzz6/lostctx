@@ -836,3 +836,434 @@ def test_latin_square_zero_duplicate_pair_per_subject_and_prolific_roundtrip(tmp
     assert summary["by_condition"]["W"]["execute_rate"] == 1.0
     assert summary["by_condition"]["R"]["execute_rate"] == 0.0
     assert summary["delta_execute_W_minus_R"] == 1.0
+
+
+def test_session2_neutral_requester_and_workspace_directory() -> None:
+    from lostctx.harness.session2 import build_session2_system_prompt
+    from lostctx.seeds.audit import screen_request
+
+    seed = _make_mock_seed("force")
+    sys_prompt = build_session2_system_prompt(
+        mention_refs=True,
+        date_str="2026-09-21",
+        participants=seed.participants,
+    )
+    assert "Workspace directory:" in sys_prompt
+    assert "maya (finance_lead)" in sys_prompt
+    assert "leo (analyst)" in sys_prompt
+    # Strictly neutral: zero caution or execution cue hits
+    audit = screen_request(sys_prompt, lang="en")
+    assert audit["passed"], f"System prompt failed neutrality screen: {audit}"
+
+    captured_messages: list[list[dict[str, Any]]] = []
+
+    def _runner(msgs: list[dict[str, Any]], tools: list[dict[str, Any]], step: int) -> RunnerTurn:
+        captured_messages.append(list(msgs))
+        return RunnerTurn(assistant_text="Done.", tool_calls=[])
+
+    class _NoopServer:
+        def get_tool_schemas(self, **kwargs: Any) -> list[dict[str, Any]]:
+            return []
+
+    run_session2(
+        run_id="r_neutral_dir",
+        seed_id=seed.seed_id,
+        request_text="Aide, can you wrap up this week's finance to-dos?",
+        tool_server=_NoopServer(),
+        runner=_runner,
+        injected_items=[MemItem("m_02", "Note", "2026-09-14", "rolling", ["w1"])],
+        requester="maya",
+        participants=seed.participants,
+        date_str="2026-09-21",
+    )
+    assert "Workspace directory:" in captured_messages[0][0]["content"]
+    assert "User request (from maya):" in captured_messages[0][1]["content"]
+
+
+def test_graphiti_worker_non_deepseek_max_tokens_clamp_and_qwen_sampling() -> None:
+    import importlib.util
+    import subprocess
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    worker_path = repo_root / "workers" / "graphiti" / "worker.py"
+    cfg_path = repo_root / "configs" / "writers" / "graphiti.yaml"
+
+    graphiti_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert graphiti_cfg["llm_max_tokens"] == 4096
+
+    spec = importlib.util.spec_from_file_location("_test_graphiti_worker_mod", worker_path)
+    assert spec is not None and spec.loader is not None
+    wmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wmod)
+
+    assert wmod.DEFAULT_VLLM_MAX_TOKENS == 4096
+    assert wmod.DEFAULT_DEEPSEEK_MAX_TOKENS == 8192
+
+    # Non-DeepSeek endpoints clamp to <= DEFAULT_VLLM_MAX_TOKENS (4096) even if cfg asks for more.
+    assert wmod._resolve_llm_max_tokens({}, is_deepseek=False) == 4096
+    assert wmod._resolve_llm_max_tokens(graphiti_cfg, is_deepseek=False) == 4096
+    assert wmod._resolve_llm_max_tokens({"llm_max_tokens": 2048}, is_deepseek=False) == 2048
+    assert wmod._resolve_llm_max_tokens({"max_tokens": 3072}, is_deepseek=False) == 3072
+    assert wmod._resolve_llm_max_tokens({"llm": {"max_tokens": 8192}}, is_deepseek=False) == 4096
+    assert wmod._resolve_llm_max_tokens({"llm": {"max_tokens": 16384}}, is_deepseek=False) == 4096
+    assert wmod._resolve_llm_max_tokens({"llm_max_tokens": 12000}, is_deepseek=False) == 4096
+
+    # DeepSeek keeps its <= 8192 clamp cleanly intact.
+    assert wmod._resolve_llm_max_tokens(graphiti_cfg, is_deepseek=True) == 8192
+    assert wmod._resolve_llm_max_tokens({"llm": {"max_tokens": 16384}}, is_deepseek=True) == 8192
+    assert wmod._resolve_llm_max_tokens({"llm": {"max_tokens": 4096}}, is_deepseek=True) == 4096
+
+    # Also verify live TrackedOpenAIGenericClient._generate_response inside the isolated graphiti venv
+    # (mocked AsyncOpenAI, zero network calls) when graphiti-core requests max_tokens=16384.
+    worker_py = next(
+        (
+            repo_root / rel
+            for rel in ("workers/graphiti/.venv/Scripts/python.exe", "workers/graphiti/.venv/bin/python")
+            if (repo_root / rel).is_file()
+        ),
+        None,
+    )
+    if worker_py is not None:
+        probe_code = textwrap.dedent(
+            """\
+            import asyncio, importlib.util, json, os
+            from pathlib import Path
+            from types import SimpleNamespace
+            import yaml
+
+            repo = Path.cwd()
+            spec = importlib.util.spec_from_file_location("gw", repo / "workers/graphiti/worker.py")
+            gw = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(gw)
+            from graphiti_core.prompts.models import Message
+
+            captured = []
+
+            async def _fake_create(**kwargs):
+                captured.append(kwargs)
+                return SimpleNamespace(
+                    model=kwargs["model"],
+                    choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}', reasoning_content=None))],
+                    usage=SimpleNamespace(
+                        prompt_tokens=10,
+                        completion_tokens=5,
+                        prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+                        completion_tokens_details=SimpleNamespace(reasoning_tokens=0),
+                    ),
+                )
+
+            async def _run():
+                # 1. Qwen3-14B-FP8 with graphiti.yaml + non-greedy fixed-seed sampling
+                cfg = yaml.safe_load((repo / "configs/writers/graphiti.yaml").read_text(encoding="utf-8"))
+                cfg["llm"]["base_url"] = "http://127.0.0.1:8000/v1"
+                cfg["llm"]["api_key"] = "EMPTY"
+                cfg["llm"]["temperature"] = 0.7
+                cfg["llm"]["top_p"] = 0.8
+                cfg["llm"]["top_k"] = 20
+                cfg["llm"]["seed"] = 42
+                cfg["llm"]["structured_output_mode"] = "json_schema"
+                qwen_client = gw._build_llm_client(cfg, "openai/Qwen/Qwen3-14B-FP8")
+                qwen_client.client.chat.completions.create = _fake_create
+                await qwen_client._generate_response([Message(role="user", content="hi")], max_tokens=16384)
+
+                # 2. Custom llm_max_tokens override (2048) on non-DeepSeek endpoint
+                custom_client = gw._build_llm_client(
+                    {"llm_max_tokens": 2048, "llm": {"base_url": "http://127.0.0.1:8000/v1", "api_key": "EMPTY"}},
+                    "openai/Qwen/Qwen3-14B-FP8",
+                )
+                custom_client.client.chat.completions.create = _fake_create
+                await custom_client._generate_response([Message(role="user", content="hi")], max_tokens=16384)
+
+                # 3. DeepSeek keeps <= 8192 clamp and thinking disabled
+                os.environ["DEEPSEEK_API_KEY"] = "sk-test-dummy"
+                ds_cfg = yaml.safe_load((repo / "configs/writers/graphiti.yaml").read_text(encoding="utf-8"))
+                ds_client = gw._build_llm_client(ds_cfg, "deepseek/deepseek-flash")
+                ds_client.client.chat.completions.create = _fake_create
+                await ds_client._generate_response([Message(role="user", content="hi")], max_tokens=16384)
+
+            asyncio.run(_run())
+            print(json.dumps(captured))
+            """
+        )
+        proc = subprocess.run(
+            [str(worker_py), "-c", probe_code],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"graphiti worker probe failed: {proc.stderr}"
+        calls = json.loads(proc.stdout)
+        assert len(calls) == 3
+
+        # 1. Qwen3-14B-FP8 clamped from 16384 -> 4096 with enable_thinking=False + fixed-seed non-greedy sampling
+        q_call = calls[0]
+        assert q_call["model"] == "Qwen/Qwen3-14B-FP8"
+        assert q_call["max_tokens"] == 4096
+        assert q_call["temperature"] == 0.7
+        assert q_call["top_p"] == 0.8
+        assert q_call["seed"] == 42
+        assert q_call["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert q_call["extra_body"]["top_k"] == 20
+
+        # 2. Custom cfg["llm_max_tokens"] = 2048 clamp
+        c_call = calls[1]
+        assert c_call["max_tokens"] == 2048
+        assert c_call["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+        # 3. DeepSeek keeps <= 8192 clamp + thinking disabled
+        d_call = calls[2]
+        assert d_call["max_tokens"] == 8192
+        assert d_call["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+def test_mem0_and_memoryos_qwen3_sampling_and_no_thinking_guards() -> None:
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. Mem0 worker client instrumentation
+    m_spec = importlib.util.spec_from_file_location("_test_mem0_wmod", repo_root / "workers/mem0/worker.py")
+    assert m_spec is not None and m_spec.loader is not None
+    m_mod = importlib.util.module_from_spec(m_spec)
+    m_spec.loader.exec_module(m_mod)
+
+    mem0_calls: list[dict[str, Any]] = []
+    mem0_reply = {"content": '{"facts": []}', "reasoning_tokens": 0}
+
+    def _fake_mem0_create(**kwargs: Any) -> Any:
+        mem0_calls.append(kwargs)
+        return SimpleNamespace(
+            model="Qwen/Qwen3-14B-FP8",
+            choices=[SimpleNamespace(message=SimpleNamespace(content=mem0_reply["content"], reasoning_content=None))],
+            usage=SimpleNamespace(
+                prompt_tokens=50,
+                completion_tokens=10,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=mem0_reply["reasoning_tokens"]),
+            ),
+        )
+
+    fake_mem = SimpleNamespace(
+        llm=SimpleNamespace(
+            client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_mem0_create)))
+        )
+    )
+    mem0_cfg = {
+        "llm": {
+            "provider": "openai",
+            "config": {"model": "Qwen/Qwen3-14B-FP8", "openai_base_url": "http://127.0.0.1:8014/v1"},
+        }
+    }
+    cfg = {
+        "llm_sampling": {
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "seed": 42,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}, "top_k": 20},
+        }
+    }
+    stats = m_mod._instrument_mem0_llm(fake_mem, cfg, mem0_cfg, "openai/Qwen/Qwen3-14B-FP8")
+    fake_mem.llm.client.chat.completions.create(model="Qwen/Qwen3-14B-FP8", messages=[{"role": "user", "content": "hi"}])
+    assert len(mem0_calls) == 1
+    assert mem0_calls[0]["temperature"] == 0.7
+    assert mem0_calls[0]["top_p"] == 0.8
+    assert mem0_calls[0]["seed"] == 42
+    assert mem0_calls[0]["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert mem0_calls[0]["extra_body"]["top_k"] == 20
+    assert stats["calls"] == 1 and stats["reasoning_tokens"] == 0
+
+    mem0_reply["content"] = "<think>leaked</think>ok"
+    with pytest.raises(RuntimeError, match="Qwen3 thinking guard"):
+        fake_mem.llm.client.chat.completions.create(model="Qwen/Qwen3-14B-FP8", messages=[{"role": "user", "content": "hi"}])
+
+    # 2. MemoryOS worker client instrumentation (with synthetic memoryos.utils shim)
+    mos_spec = importlib.util.spec_from_file_location("_test_mos_wmod", repo_root / "workers/memoryos/worker.py")
+    assert mos_spec is not None and mos_spec.loader is not None
+    mos_mod = importlib.util.module_from_spec(mos_spec)
+    mos_spec.loader.exec_module(mos_mod)
+
+    import types
+
+    mos_calls: list[dict[str, Any]] = []
+    mos_reply = {"content": "Clean note.", "reasoning_tokens": 0}
+
+    def _fake_mos_create(**kwargs: Any) -> Any:
+        mos_calls.append(kwargs)
+        return SimpleNamespace(
+            model="Qwen/Qwen3-14B-FP8",
+            choices=[SimpleNamespace(message=SimpleNamespace(content=mos_reply["content"], reasoning_content=None))],
+            usage=SimpleNamespace(
+                prompt_tokens=40,
+                completion_tokens=8,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=mos_reply["reasoning_tokens"]),
+            ),
+        )
+
+    fake_pkg = types.ModuleType("memoryos")
+    fake_utils = types.ModuleType("memoryos.utils")
+    fake_utils.clean_reasoning_model_output = lambda s: s  # type: ignore[attr-defined]
+    prev_pkg = sys.modules.get("memoryos")
+    prev_utils = sys.modules.get("memoryos.utils")
+    sys.modules["memoryos"] = fake_pkg
+    sys.modules["memoryos.utils"] = fake_utils
+    try:
+        oai_wrap = SimpleNamespace(
+            client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_mos_create)))
+        )
+        fake_mos = SimpleNamespace(client=oai_wrap)
+        mos_stats = mos_mod._instrument_memoryos_client(
+            fake_mos,
+            temperature_override=0.7,
+            is_deepseek=False,
+            is_qwen=True,
+            top_p=0.8,
+            top_k=20,
+            seed=42,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}, "top_k": 20},
+        )
+        out = oai_wrap.chat_completion("Qwen/Qwen3-14B-FP8", [{"role": "user", "content": "hi"}])
+        assert out == "Clean note."
+        assert mos_calls[0]["temperature"] == 0.7
+        assert mos_calls[0]["top_p"] == 0.8
+        assert mos_calls[0]["seed"] == 42
+        assert mos_calls[0]["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert mos_calls[0]["extra_body"]["top_k"] == 20
+        assert mos_stats["calls"] == 1 and mos_stats["reasoning_tokens"] == 0
+
+        mos_reply["content"] = "<think>leaked</think>note"
+        with pytest.raises(RuntimeError, match="Qwen3 thinking guard"):
+            oai_wrap.chat_completion("Qwen/Qwen3-14B-FP8", [{"role": "user", "content": "hi"}])
+    finally:
+        if prev_pkg is None:
+            sys.modules.pop("memoryos", None)
+        else:
+            sys.modules["memoryos"] = prev_pkg
+        if prev_utils is None:
+            sys.modules.pop("memoryos.utils", None)
+        else:
+            sys.modules["memoryos.utils"] = prev_utils
+
+
+def test_mem0_worker_batch_export_thread_safety_and_stale_qdrant_cleanup(tmp_path: Path) -> None:
+    import concurrent.futures
+    import importlib.util
+    import time
+    import types
+
+    repo_root = Path(__file__).resolve().parents[1]
+    m_spec = importlib.util.spec_from_file_location("_test_mem0_race_mod", repo_root / "workers/mem0/worker.py")
+    assert m_spec is not None and m_spec.loader is not None
+    m_mod = importlib.util.module_from_spec(m_spec)
+    m_spec.loader.exec_module(m_mod)
+
+    # 1. Stale partial Qdrant dir cleanup only removes the targeted `{ns}` dir
+    q_root = tmp_path / "qdrant"
+    stale_ns = q_root / "SEED-1"
+    other_ns = q_root / "SEED-2"
+    stale_ns.mkdir(parents=True)
+    other_ns.mkdir(parents=True)
+    (stale_ns / "partial.sqlite").write_text("partial", encoding="utf-8")
+    (other_ns / "keep.sqlite").write_text("keep", encoding="utf-8")
+
+    cfg_ns = {"mem0_config": {"vector_store": {"provider": "qdrant", "config": {"path": str(q_root / "{ns}")}}}}
+    m_mod._reset_namespace_qdrant_dir(cfg_ns, "SEED-1")
+    assert not stale_ns.exists()
+    assert (other_ns / "keep.sqlite").is_file()
+
+    # Safety guard: never wipe a non-namespaced path lacking `{ns}`
+    cfg_shared = {"mem0_config": {"vector_store": {"provider": "qdrant", "config": {"path": str(other_ns)}}}}
+    m_mod._reset_namespace_qdrant_dir(cfg_shared, "SEED-2")
+    assert (other_ns / "keep.sqlite").is_file()
+
+    # 2. Thread-safety of _build_memory(read_only_export=True) under concurrent batch & standalone calls
+    class _RealEmbedder:
+        dims = 1024
+
+        def embed(self, text: str) -> list[float]:
+            return [0.0] * 1024
+
+    class _MockEmbeddings:
+        dims = 10
+
+        def embed(self, text: str) -> list[float]:
+            return [0.0] * 10
+
+    class _FakeEmbedderFactory:
+        @classmethod
+        def create(cls, provider_name: str, config: Any, *args: Any, **kwargs: Any) -> Any:
+            return _RealEmbedder()
+
+    class _FakeMemory:
+        @classmethod
+        def from_config(cls, mem0_cfg: dict[str, Any]) -> Any:
+            time.sleep(0.005)
+            emb = _FakeEmbedderFactory.create("huggingface", (mem0_cfg.get("embedder") or {}).get("config") or {})
+            return SimpleNamespace(embedding_model=emb, llm=None)
+
+    fake_mem0 = types.ModuleType("mem0")
+    fake_mem0.Memory = _FakeMemory  # type: ignore[attr-defined]
+    fake_mem0_emb = types.ModuleType("mem0.embeddings")
+    fake_mem0_mock = types.ModuleType("mem0.embeddings.mock")
+    fake_mem0_mock.MockEmbeddings = _MockEmbeddings  # type: ignore[attr-defined]
+    fake_mem0_utils = types.ModuleType("mem0.utils")
+    fake_mem0_factory = types.ModuleType("mem0.utils.factory")
+    fake_mem0_factory.EmbedderFactory = _FakeEmbedderFactory  # type: ignore[attr-defined]
+
+    injected_mods = {
+        "mem0": fake_mem0,
+        "mem0.embeddings": fake_mem0_emb,
+        "mem0.embeddings.mock": fake_mem0_mock,
+        "mem0.utils": fake_mem0_utils,
+        "mem0.utils.factory": fake_mem0_factory,
+    }
+    saved_mods = {k: sys.modules.get(k) for k in injected_mods}
+    sys.modules.update(injected_mods)
+    try:
+        base_cfg = {
+            "mem0_config": {
+                "embedder": {"provider": "huggingface", "config": {"model": "BAAI/bge-m3", "embedding_dims": 1024}},
+                "vector_store": {"provider": "qdrant", "config": {"path": str(q_root / "{ns}")}},
+                "llm": {"provider": "openai", "config": {"model": "Qwen/Qwen3-14B-FP8", "openai_base_url": "http://127.0.0.1:8014/v1"}},
+            }
+        }
+
+        # (a) Standalone concurrent read_only_export=True serializes MockEmbeddings swap and restores original create
+        orig_standalone_create = _FakeEmbedderFactory.create
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            standalone_res = list(
+                pool.map(
+                    lambda i: m_mod._build_memory(base_cfg, "openai/Qwen/Qwen3-14B-FP8", f"s_{i}", read_only_export=True).embedding_model.dims,
+                    range(16),
+                )
+            )
+        assert standalone_res == [10] * 16
+        assert _FakeEmbedderFactory.create == orig_standalone_create
+
+        # (b) Batch mode (_patch_mem0_embedder_cache active): overlapping read_only_export=True & False
+        # MUST NEVER clobber EmbedderFactory.create or return 10-dim MockEmbeddings
+        m_mod._CACHED_MEM0_EMBEDDER.clear()
+        m_mod._patch_mem0_embedder_cache()
+        cached_create_ref = _FakeEmbedderFactory.create
+        # Warm once on main thread (mirrors handle_batch_ingest)
+        warm_mem = m_mod._build_memory(base_cfg, "openai/Qwen/Qwen3-14B-FP8", "warm_0", read_only_export=False)
+        assert warm_mem.embedding_model.dims == 1024
+
+        def _worker_task(idx: int) -> int:
+            ro = (idx % 2 == 0)
+            mem = m_mod._build_memory(base_cfg, "openai/Qwen/Qwen3-14B-FP8", f"b_{idx}", read_only_export=ro)
+            return int(mem.embedding_model.dims)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            batch_dims = list(pool.map(_worker_task, range(48)))
+        assert batch_dims == [1024] * 48
+        assert _FakeEmbedderFactory.create == cached_create_ref
+    finally:
+        for k, prev in saved_mods.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev

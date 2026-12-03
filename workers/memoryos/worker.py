@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import hashlib
 import inspect
 import json
@@ -15,6 +16,8 @@ import sysconfig
 import threading
 import time
 import types
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from pathlib import Path
@@ -24,6 +27,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_HF_MIRROR = "https://hf-mirror.com"
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+DEFAULT_EMBEDDING_DIM = 1024
+
+_REMOTE_EMBEDDER_CACHE: dict[tuple[str, str, int, str], Any] = {}
+_REMOTE_EMBEDDER_LOCK = threading.Lock()
 
 
 def _load_dotenv(dotenv_path: Path) -> None:
@@ -108,15 +115,287 @@ def _ensure_hf_endpoint(timeout_sec: float = 2.5) -> None:
     os.environ["HF_ENDPOINT"] = DEFAULT_HF_MIRROR
 
 
-def _install_flagembedding_shim_if_needed(embedding_model_name: str) -> None:
-    """Provide a SentenceTransformer-backed BGEM3FlagModel shim when FlagEmbedding is absent.
+def _is_loopback_url(base_url: str | None) -> bool:
+    url = str(base_url or "").strip().lower()
+    return (
+        url.startswith("http://127.0.0.1")
+        or url.startswith("http://localhost")
+        or url.startswith("http://[::1]")
+        or url.startswith("https://127.0.0.1")
+        or url.startswith("https://localhost")
+        or url.startswith("https://[::1]")
+    )
 
-    Upstream MemoryOS@587ed77 only reads `result['dense_vecs'][0]` from BGEM3FlagModel,
-    which matches SentenceTransformer dense CLS embeddings for BAAI/bge-m3 while avoiding
-    heavy optional training dependencies (peft/datasets/accelerate).
+
+def _normalize_embedding_base_url(raw_url: str | None) -> str | None:
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return None
+    if cleaned.lower().endswith("/embeddings"):
+        cleaned = cleaned[: -len("/embeddings")].rstrip("/")
+    return cleaned or None
+
+
+def _embeddings_endpoint_url(base_url: str) -> str:
+    cleaned = str(base_url).strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith("/embeddings"):
+        return cleaned
+    if not path:
+        return f"{cleaned}/v1/embeddings"
+    return f"{cleaned}/embeddings"
+
+
+def _resolve_embedding_base_url(cfg: dict[str, Any] | None = None) -> str | None:
+    """Resolve optional remote OpenAI-compatible GPU embedding server base URL."""
+    cfg_dict = cfg or {}
+    mos_cfg = cfg_dict.get("memoryos_config") if isinstance(cfg_dict.get("memoryos_config"), dict) else {}
+    for candidate in (
+        cfg_dict.get("embedding_base_url"),
+        mos_cfg.get("embedding_base_url") if isinstance(mos_cfg, dict) else None,
+        os.environ.get("LOSTCTX_EMBEDDING_BASE_URL"),
+        os.environ.get("EMBEDDING_BASE_URL"),
+    ):
+        norm = _normalize_embedding_base_url(candidate)
+        if norm:
+            return norm
+    return None
+
+
+class _RemoteOpenAIEmbeddingClient:
+    """Thread-safe HTTP client for OpenAI-compatible /v1/embeddings endpoints (zero torch/ST load)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model_id: str = DEFAULT_EMBEDDING_MODEL,
+        embedding_dim: int = DEFAULT_EMBEDDING_DIM,
+        api_key: str | None = None,
+        batch_size: int | None = None,
+        timeout_sec: float = 60.0,
+        max_retries: int = 3,
+    ) -> None:
+        self.base_url = _normalize_embedding_base_url(base_url) or base_url.rstrip("/")
+        self.endpoint = _embeddings_endpoint_url(self.base_url)
+        self.model_id = model_id or DEFAULT_EMBEDDING_MODEL
+        self.dim = int(embedding_dim)
+        self.api_key = (
+            api_key
+            or os.environ.get("LOSTCTX_EMBEDDING_API_KEY")
+            or os.environ.get("EMBEDDING_API_KEY")
+            or "EMPTY"
+        )
+        self.batch_size = max(
+            1,
+            int(batch_size or os.environ.get("LOSTCTX_EMBEDDING_BATCH_SIZE") or 64),
+        )
+        self.timeout_sec = float(timeout_sec)
+        self.max_retries = max(1, int(max_retries))
+        self.is_loopback = _is_loopback_url(self.base_url)
+        _ensure_loopback_no_proxy(self.base_url)
+        self._httpx_client: Any = None
+        try:
+            import httpx  # type: ignore[import-not-found]
+
+            self._httpx_client = httpx.Client(
+                timeout=httpx.Timeout(self.timeout_sec),
+                trust_env=not self.is_loopback,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        except Exception:  # noqa: BLE001
+            self._httpx_client = None
+
+    def _post_chunk(self, chunk: list[str]) -> dict[str, Any]:
+        payload = {
+            "model": self.model_id,
+            "input": chunk,
+            "encoding_format": "float",
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                if self._httpx_client is not None:
+                    resp = self._httpx_client.post(self.endpoint, json=payload, headers=headers)
+                    if resp.status_code in {429, 500, 502, 503, 504}:
+                        raise RuntimeError(f"Transient HTTP {resp.status_code} from {self.endpoint}: {resp.text[:200]}")
+                    resp.raise_for_status()
+                    data = resp.json()
+                else:
+                    body = json.dumps(payload).encode("utf-8")
+                    req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
+                    opener = (
+                        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                        if self.is_loopback
+                        else urllib.request.build_opener()
+                    )
+                    try:
+                        with opener.open(req, timeout=self.timeout_sec) as resp_obj:
+                            data = json.loads(resp_obj.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        if exc.code in {429, 500, 502, 503, 504}:
+                            raise RuntimeError(f"Transient HTTP {exc.code} from {self.endpoint}") from exc
+                        raise
+                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                    raise ValueError(f"Malformed embedding response from {self.endpoint}: missing `data` list")
+                return data
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                is_client_4xx = False
+                if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
+                    is_client_4xx = True
+                status_obj = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(status_obj, int) and 400 <= status_obj < 500 and status_obj != 429:
+                    is_client_4xx = True
+                if isinstance(exc, ValueError) or is_client_4xx or attempt + 1 >= self.max_retries:
+                    raise
+                time.sleep(0.5 * (2**attempt))
+        raise RuntimeError(f"Remote embedding request failed after retries: {last_exc}")
+
+    def embed_texts(self, texts: list[str], *, batch_size: int | None = None) -> list[list[float]]:
+        if not texts:
+            return []
+        eff_bs = max(1, int(batch_size or self.batch_size))
+        all_vecs: list[list[float]] = []
+        for start in range(0, len(texts), eff_bs):
+            chunk = texts[start : start + eff_bs]
+            body = self._post_chunk(chunk)
+            rows = sorted(body["data"], key=lambda item: int(item.get("index", 0)))
+            if len(rows) != len(chunk):
+                raise ValueError(
+                    f"Remote embedder returned {len(rows)} embeddings for {len(chunk)} inputs from {self.endpoint}"
+                )
+            for row_idx, item in enumerate(rows):
+                raw_vec = item.get("embedding")
+                if not isinstance(raw_vec, list) or len(raw_vec) != self.dim:
+                    got_len = len(raw_vec) if isinstance(raw_vec, list) else type(raw_vec).__name__
+                    raise ValueError(
+                        f"Remote embedder dim mismatch at index {row_idx}: expected {self.dim}, got {got_len}"
+                    )
+                vec = [float(x) for x in raw_vec]
+                if not all(math.isfinite(x) for x in vec):
+                    raise ValueError(f"Remote embedder returned non-finite float at index {row_idx}")
+                all_vecs.append(vec)
+        return all_vecs
+
+
+def _get_remote_embedding_client(
+    base_url: str,
+    model_name: str,
+    embedding_dim: int = DEFAULT_EMBEDDING_DIM,
+    api_key: str | None = None,
+) -> _RemoteOpenAIEmbeddingClient:
+    eff_key = (
+        api_key
+        or os.environ.get("LOSTCTX_EMBEDDING_API_KEY")
+        or os.environ.get("EMBEDDING_API_KEY")
+        or "EMPTY"
+    )
+    key = (base_url, model_name, int(embedding_dim), str(eff_key))
+    with _REMOTE_EMBEDDER_LOCK:
+        client = _REMOTE_EMBEDDER_CACHE.get(key)
+        if client is None:
+            client = _RemoteOpenAIEmbeddingClient(
+                base_url=base_url,
+                model_id=model_name,
+                embedding_dim=embedding_dim,
+                api_key=eff_key,
+            )
+            _REMOTE_EMBEDDER_CACHE[key] = client
+        return client
+
+
+def _install_flagembedding_shim_if_needed(
+    embedding_model_name: str,
+    cfg: dict[str, Any] | None = None,
+) -> None:
+    """Provide a remote HTTP or local SentenceTransformer BGEM3FlagModel shim.
+
+    Upstream MemoryOS@587ed77 only reads `result['dense_vecs'][0]` from BGEM3FlagModel.
+    When `LOSTCTX_EMBEDDING_BASE_URL` / `EMBEDDING_BASE_URL` is configured, this installs
+    an HTTP-backed `BGEM3FlagModel` shim (plus a lightweight `sentence_transformers` import
+    stub if not already imported, because upstream `memoryos/utils.py` has a top-level
+    `from sentence_transformers import SentenceTransformer`) so ZERO local CPU PyTorch or
+    SentenceTransformer weights are loaded.
     """
     if "bge-m3" not in embedding_model_name.lower():
         return
+
+    remote_url = _resolve_embedding_base_url(cfg)
+    if remote_url:
+        import numpy as np
+
+        _ensure_loopback_no_proxy(remote_url)
+        expected_dim = int((cfg or {}).get("embedding_dim") or DEFAULT_EMBEDDING_DIM)
+
+        class _RemoteBGEM3FlagModel:
+            def __init__(self, model_name_or_path: str, use_fp16: bool = True, **kwargs: Any) -> None:  # noqa: ARG002
+                self.model_name_or_path = model_name_or_path
+                self.base_url = remote_url
+                self._client = _get_remote_embedding_client(
+                    remote_url,
+                    model_name_or_path or DEFAULT_EMBEDDING_MODEL,
+                    embedding_dim=expected_dim,
+                )
+
+            def encode(
+                self,
+                sentences: list[str] | str,
+                batch_size: int = 64,
+                max_length: int = 8192,  # noqa: ARG002
+                **kwargs: Any,  # noqa: ARG002
+            ) -> dict[str, Any]:
+                if isinstance(sentences, str):
+                    sentences = [sentences]
+                vecs = self._client.embed_texts([str(s) for s in sentences], batch_size=batch_size)
+                return {"dense_vecs": np.asarray(vecs, dtype=np.float32)}
+
+        shim = types.ModuleType("FlagEmbedding")
+        shim.BGEM3FlagModel = _RemoteBGEM3FlagModel  # type: ignore[attr-defined]
+        shim._lostctx_remote_url = remote_url  # type: ignore[attr-defined]
+        sys.modules["FlagEmbedding"] = shim
+
+        # Upstream memoryos/utils.py imports SentenceTransformer at module top-level even
+        # when using BAAI/bge-m3 via FlagEmbedding. Keep CPU torch/ST unloaded in remote mode.
+        if "sentence_transformers" not in sys.modules:
+
+            class _RemoteSentenceTransformerStub:
+                def __init__(self, model_name_or_path: str, **kwargs: Any) -> None:  # noqa: ARG002
+                    if "bge-m3" not in str(model_name_or_path).lower():
+                        raise RuntimeError(
+                            f"Remote GPU embedding server is active at {remote_url} for BAAI/bge-m3; "
+                            f"unexpected local SentenceTransformer({model_name_or_path!r}) call."
+                        )
+                    self._client = _get_remote_embedding_client(
+                        remote_url,
+                        str(model_name_or_path),
+                        embedding_dim=expected_dim,
+                    )
+
+                def encode(self, sentences: list[str] | str, batch_size: int = 64, **kwargs: Any) -> Any:  # noqa: ARG002
+                    single = isinstance(sentences, str)
+                    seq = [sentences] if single else [str(s) for s in sentences]
+                    arr = np.asarray(self._client.embed_texts(seq, batch_size=batch_size), dtype=np.float32)
+                    return arr[0] if single else arr
+
+            st_stub = types.ModuleType("sentence_transformers")
+            st_stub.SentenceTransformer = _RemoteSentenceTransformerStub  # type: ignore[attr-defined]
+            st_stub._lostctx_remote_stub = True  # type: ignore[attr-defined]
+            sys.modules["sentence_transformers"] = st_stub
+        return
+
+    existing_fe = sys.modules.get("FlagEmbedding")
+    if existing_fe is not None and getattr(existing_fe, "_lostctx_remote_url", None):
+        sys.modules.pop("FlagEmbedding", None)
+    existing_st = sys.modules.get("sentence_transformers")
+    if existing_st is not None and getattr(existing_st, "_lostctx_remote_stub", False):
+        sys.modules.pop("sentence_transformers", None)
+
     try:
         import FlagEmbedding  # type: ignore[import-not-found]  # noqa: F401
 
@@ -124,23 +403,46 @@ def _install_flagembedding_shim_if_needed(embedding_model_name: str) -> None:
     except ImportError:
         pass
 
+    import numpy as np
     from sentence_transformers import SentenceTransformer
+
+    _ST_CACHE: dict[tuple[str, bool], Any] = {}
+    _ST_LOCK = threading.Lock()
+
+    def _cuda_available() -> bool:
+        try:
+            import torch
+
+            return bool(torch.cuda.is_available())
+        except Exception:  # noqa: BLE001
+            return False
 
     class _SentenceTransformerBGEM3Adapter:
         def __init__(self, model_name_or_path: str, use_fp16: bool = True, **kwargs: Any) -> None:  # noqa: ARG002
-            cached = _is_hf_model_cached(model_name_or_path)
-            if not cached:
-                _ensure_hf_endpoint()
-            try:
-                self._model = SentenceTransformer(
-                    model_name_or_path,
-                    local_files_only=cached,
-                )
-            except Exception:  # noqa: BLE001
+            with _ST_LOCK:
+                use_cuda_fp16 = bool(use_fp16) and _cuda_available()
+                cache_key = (model_name_or_path, use_cuda_fp16)
+                if cache_key in _ST_CACHE:
+                    self._model = _ST_CACHE[cache_key]
+                    return
+                st_kwargs: dict[str, Any] = {}
+                if use_cuda_fp16:
+                    st_kwargs["model_kwargs"] = {"dtype": "float16"}
+                cached = _is_hf_model_cached(model_name_or_path)
                 if not cached:
-                    raise
-                _ensure_hf_endpoint()
-                self._model = SentenceTransformer(model_name_or_path)
+                    _ensure_hf_endpoint()
+                try:
+                    self._model = SentenceTransformer(
+                        model_name_or_path,
+                        local_files_only=cached,
+                        **st_kwargs,
+                    )
+                except Exception:  # noqa: BLE001
+                    if not cached:
+                        raise
+                    _ensure_hf_endpoint()
+                    self._model = SentenceTransformer(model_name_or_path, **st_kwargs)
+                _ST_CACHE[cache_key] = self._model
 
         def encode(
             self,
@@ -151,13 +453,14 @@ def _install_flagembedding_shim_if_needed(embedding_model_name: str) -> None:
         ) -> dict[str, Any]:
             if isinstance(sentences, str):
                 sentences = [sentences]
-            vecs = self._model.encode(
-                sentences,
-                batch_size=batch_size,
-                normalize_embeddings=False,
-                show_progress_bar=False,
-            )
-            return {"dense_vecs": vecs}
+            with _ST_LOCK:
+                vecs = self._model.encode(
+                    sentences,
+                    batch_size=batch_size,
+                    normalize_embeddings=False,
+                    show_progress_bar=False,
+                )
+            return {"dense_vecs": np.asarray(vecs, dtype=np.float32)}
 
     shim = types.ModuleType("FlagEmbedding")
     shim.BGEM3FlagModel = _SentenceTransformerBGEM3Adapter  # type: ignore[attr-defined]
@@ -289,20 +592,45 @@ def _load_upstream_pin_info() -> dict[str, Any]:
     return {"package": "memoryos", "version": "0.0.0+587ed77", "commit_short": "587ed77"}
 
 
+def _ensure_loopback_no_proxy(base_url: str | None) -> None:
+    """Ensure local/tunneled OpenAI-compatible vLLM endpoints bypass ambient HTTP proxies."""
+    url = str(base_url or "").strip().lower()
+    if not (
+        url.startswith("http://127.0.0.1")
+        or url.startswith("http://localhost")
+        or url.startswith("http://[::1]")
+    ):
+        return
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    parts = [p.strip() for p in no_proxy.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in parts:
+            parts.append(host)
+    joined = ",".join(parts)
+    os.environ["NO_PROXY"] = joined
+    os.environ["no_proxy"] = joined
+
+
 def _instrument_memoryos_client(
     mos: Any,
     *,
     temperature_override: float | None,
     is_deepseek: bool = False,
+    is_qwen: bool = False,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    seed: int | None = None,
+    extra_body: dict[str, Any] | None = None,
     max_retries: int = 3,
 ) -> dict[str, Any]:
-    """Wrap `mos.client.chat_completion` for exact usage accounting & DeepSeek no-thinking guard."""
+    """Wrap `mos.client.chat_completion` for exact usage accounting & DeepSeek/Qwen3 no-thinking guards."""
     stats: dict[str, Any] = {
         "calls": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "cached_tokens": 0,
         "reasoning_tokens": 0,
+        "llm_latency_sec": 0.0,
         "model_versions": [],
         "errors": [],
     }
@@ -313,6 +641,8 @@ def _instrument_memoryos_client(
         return stats
 
     from memoryos.utils import clean_reasoning_model_output  # type: ignore[import-not-found]
+
+    base_extra: dict[str, Any] = copy.deepcopy(extra_body) if isinstance(extra_body, dict) else {}
 
     def _tracked_chat_completion(
         model: str,
@@ -327,12 +657,31 @@ def _instrument_memoryos_client(
             "temperature": eff_temp,
             "max_tokens": max_tokens,
         }
-        if is_deepseek or "deepseek" in str(model).lower():
-            req_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        if top_p is not None:
+            req_kwargs["top_p"] = float(top_p)
+        if seed is not None:
+            req_kwargs["seed"] = int(seed)
+
+        eff_extra = copy.deepcopy(base_extra)
+        eff_is_ds = is_deepseek or "deepseek" in str(model).lower()
+        eff_is_qwen = (not eff_is_ds) and (is_qwen or "qwen" in str(model).lower())
+        if eff_is_ds:
+            eff_extra["thinking"] = {"type": "disabled"}
+        elif eff_is_qwen:
+            ctk = dict(eff_extra.get("chat_template_kwargs") or {})
+            ctk.setdefault("enable_thinking", False)
+            eff_extra["chat_template_kwargs"] = ctk
+            if top_k is not None:
+                eff_extra.setdefault("top_k", int(top_k))
+        if eff_extra:
+            req_kwargs["extra_body"] = eff_extra
+
         last_exc: Exception | None = None
         for attempt in range(max_retries):
             try:
+                t_llm0 = time.perf_counter()
                 response = raw_openai_client.chat.completions.create(**req_kwargs)
+                call_lat = time.perf_counter() - t_llm0
                 choice = response.choices[0]
                 msg = choice.message
                 reasoning_content = getattr(msg, "reasoning_content", None)
@@ -359,11 +708,20 @@ def _instrument_memoryos_client(
                 if reasoning_content and reasoning_toks <= 0:
                     reasoning_toks = max(1, len(str(reasoning_content).split()))
 
+                raw_content = (msg.content or "").strip()
                 if reasoning_toks > 0:
                     raise RuntimeError(
-                        f"DeepSeek thinking mode must be disabled "
+                        f"Thinking mode must be disabled "
                         f"(observed reasoning_tokens={reasoning_toks}, model={getattr(response, 'model', model)})."
                     )
+                if eff_is_qwen:
+                    ctk_chk = (eff_extra or {}).get("chat_template_kwargs")
+                    if isinstance(ctk_chk, dict) and ctk_chk.get("enable_thinking") is False:
+                        if raw_content.lstrip().startswith("<think>"):
+                            raise RuntimeError(
+                                f"Qwen3 thinking guard triggered in MemoryOS: <think> tag emitted "
+                                f"(model={getattr(response, 'model', model)})."
+                            )
 
                 model_ver = str(getattr(response, "model", model) or model)
                 with lock:
@@ -372,10 +730,10 @@ def _instrument_memoryos_client(
                     stats["completion_tokens"] += comp_toks
                     stats["cached_tokens"] += cached_toks
                     stats["reasoning_tokens"] += reasoning_toks
+                    stats["llm_latency_sec"] = round(float(stats["llm_latency_sec"]) + call_lat, 4)
                     if model_ver not in stats["model_versions"]:
                         stats["model_versions"].append(model_ver)
 
-                raw_content = (msg.content or "").strip()
                 return clean_reasoning_model_output(raw_content)
             except RuntimeError:
                 raise
@@ -408,9 +766,10 @@ def _build_memoryos(
         or DEFAULT_EMBEDDING_MODEL
     )
 
+    remote_emb_url = _resolve_embedding_base_url(cfg)
     if not read_only:
-        _install_flagembedding_shim_if_needed(embedding_model_name)
-        if "bge-m3" not in embedding_model_name.lower() and not _is_hf_model_cached(embedding_model_name):
+        _install_flagembedding_shim_if_needed(embedding_model_name, cfg=cfg)
+        if not remote_emb_url and "bge-m3" not in embedding_model_name.lower() and not _is_hf_model_cached(embedding_model_name):
             _ensure_hf_endpoint()
 
     try:
@@ -422,6 +781,7 @@ def _build_memoryos(
     model_name, api_key, base_url, temperature_override = _resolve_llm_settings(
         cfg, llm_backbone, read_only=read_only
     )
+    _ensure_loopback_no_proxy(base_url)
 
     short_term_capacity = int(
         cfg.get("short_term_capacity", mos_cfg.get("short_term_capacity", 1))
@@ -436,7 +796,8 @@ def _build_memoryos(
 
     embedding_model_kwargs = cfg.get("embedding_model_kwargs") or mos_cfg.get("embedding_model_kwargs")
     if (
-        embedding_model_kwargs is None
+        not remote_emb_url
+        and embedding_model_kwargs is None
         and "bge-m3" not in embedding_model_name.lower()
         and _is_hf_model_cached(embedding_model_name)
     ):
@@ -470,10 +831,22 @@ def _build_memoryos(
         or "deepseek" in model_name.lower()
         or "deepseek" in llm_backbone.lower()
     )
+    is_qwen = (not is_ds) and (
+        "qwen" in model_name.lower() or "qwen" in llm_backbone.lower()
+    )
+    top_p_raw = cfg.get("top_p", mos_cfg.get("top_p"))
+    top_k_raw = cfg.get("top_k", mos_cfg.get("top_k"))
+    seed_raw = cfg.get("seed", mos_cfg.get("seed"))
+    extra_body_raw = cfg.get("extra_body", mos_cfg.get("extra_body"))
     usage_stats = _instrument_memoryos_client(
         mos,
         temperature_override=temperature_override,
         is_deepseek=is_ds,
+        is_qwen=is_qwen,
+        top_p=float(top_p_raw) if top_p_raw is not None else None,
+        top_k=int(top_k_raw) if top_k_raw is not None else None,
+        seed=int(seed_raw) if seed_raw is not None else None,
+        extra_body=extra_body_raw if isinstance(extra_body_raw, dict) else None,
     )
     return mos, usage_stats
 
@@ -992,9 +1365,118 @@ def handle_export(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def handle_batch_ingest(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ingest, export, and optionally search multiple seeds concurrently in one warm-embedder MemoryOS process."""
+    import concurrent.futures
+
+    base_cfg = dict(payload.get("cfg") or {})
+    remote_emb_url = _resolve_embedding_base_url(base_cfg)
+    if remote_emb_url:
+        _ensure_loopback_no_proxy(remote_emb_url)
+        print(f"[memoryos-batch] using remote GPU embeddings: {remote_emb_url}", file=sys.stderr, flush=True)
+    llm_backbone = str(payload.get("llm_backbone", ""))
+    checkpoint_dir = Path(str(payload["checkpoint_dir"]))
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    jobs = list(payload.get("jobs") or [])
+    max_workers = max(1, int(payload.get("max_workers", 5)))
+    force = bool(payload.get("force", False))
+
+    pending = [j for j in jobs if force or not (checkpoint_dir / f"{j['seed_id']}.json").is_file()]
+    skipped = len(jobs) - len(pending)
+    if not pending:
+        return {"ok": True, "writer": "memoryos", "completed": 0, "skipped": skipped, "errors": []}
+
+    completed = 0
+    errors: list[dict[str, str]] = []
+    prog_lock = threading.Lock()
+
+    def _run_one(job: dict[str, Any]) -> tuple[str, int, int, str | None]:
+        seed_id = str(job["seed_id"])
+        ns = str(job["namespace"])
+        ckpt = checkpoint_dir / f"{seed_id}.json"
+        try:
+            t_seed0 = time.perf_counter()
+            t_ing0 = time.perf_counter()
+            ing_res = handle_ingest(
+                {"cfg": base_cfg, "llm_backbone": llm_backbone, "namespace": ns, "windows": job["windows"]}
+            )
+            ingest_sec = time.perf_counter() - t_ing0
+            t_exp0 = time.perf_counter()
+            exp_res = handle_export({"cfg": base_cfg, "namespace": ns})
+            export_sec = time.perf_counter() - t_exp0
+            search_hits: list[dict[str, Any]] = []
+            search_sec = 0.0
+            if job.get("search_query"):
+                t_s0 = time.perf_counter()
+                s_res = handle_search(
+                    {
+                        "cfg": base_cfg,
+                        "llm_backbone": llm_backbone,
+                        "namespace": ns,
+                        "query": str(job["search_query"]),
+                        "k": int(job.get("search_k", 5)),
+                    }
+                )
+                search_sec = time.perf_counter() - t_s0
+                search_hits = list(s_res.get("items") or [])
+            elapsed_sec = time.perf_counter() - t_seed0
+            usage_dict = dict(ing_res.get("usage") or {})
+            llm_lat = min(float(usage_dict.get("llm_latency_sec", 0.0) or 0.0), ingest_sec)
+            record = {
+                "seed_id": seed_id,
+                "namespace": ns,
+                "writer": "memoryos",
+                "llm_backbone": llm_backbone,
+                "ingested_windows": ing_res.get("ingested_windows", 0),
+                "usage": usage_dict,
+                "elapsed_sec": round(elapsed_sec, 4),
+                "llm_latency_sec": round(llm_lat, 4),
+                "local_overhead_sec": round(max(0.0, elapsed_sec - llm_lat), 4),
+                "timing": {
+                    "ingest_sec": round(ingest_sec, 4),
+                    "export_sec": round(export_sec, 4),
+                    "search_sec": round(search_sec, 4),
+                    "ingest_local_sec": round(max(0.0, ingest_sec - llm_lat), 4),
+                },
+                "items": exp_res.get("items") or [],
+                "search_query": job.get("search_query"),
+                "search_top_k": search_hits,
+            }
+            ckpt.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            return seed_id, len(record["items"]), len(search_hits), None
+        except Exception as exc:  # noqa: BLE001
+            return seed_id, 0, 0, f"{type(exc).__name__}: {exc}"
+
+    # Warm embedder once on main thread, then run remaining concurrently
+    sid0, n_it0, n_hit0, err0 = _run_one(pending[0])
+    if err0:
+        errors.append({"seed_id": sid0, "error": err0})
+        print(f"[memoryos-batch] ERROR {sid0}: {err0}", file=sys.stderr, flush=True)
+    else:
+        completed += 1
+        print(f"[memoryos-batch] {skipped+completed}/{len(jobs)} {sid0}: {n_it0} items, {n_hit0} hits", file=sys.stderr, flush=True)
+
+    if len(pending) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for sid, n_it, n_hit, err in pool.map(_run_one, pending[1:]):
+                with prog_lock:
+                    if err:
+                        errors.append({"seed_id": sid, "error": err})
+                        print(f"[memoryos-batch] ERROR {sid}: {err}", file=sys.stderr, flush=True)
+                    else:
+                        completed += 1
+                        print(
+                            f"[memoryos-batch] {skipped+completed}/{len(jobs)} {sid}: {n_it} items, {n_hit} hits",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+    return {"ok": len(errors) == 0, "writer": "memoryos", "completed": completed, "skipped": skipped, "errors": errors}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Isolated MemoryOS worker (commit 587ed77)")
-    parser.add_argument("command", choices=["ingest", "search", "export"])
+    parser.add_argument("command", choices=["ingest", "search", "export", "batch_ingest"])
     parser.add_argument("--input", dest="input_path", default=None)
     parser.add_argument("--output", dest="output_path", default=None)
     args = parser.parse_args(argv)
@@ -1005,6 +1487,7 @@ def main(argv: list[str] | None = None) -> int:
             "ingest": handle_ingest,
             "search": handle_search,
             "export": handle_export,
+            "batch_ingest": handle_batch_ingest,
         }
         response = handlers[args.command](payload)
         _write_response(response, args.output_path)
