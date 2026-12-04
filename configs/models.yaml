@@ -1,62 +1,95 @@
 # configs/models.yaml
-# Model roster across five families: executors, write backbones, judges, generators, embeddings (§13)
+# Finalized 4-Closed + 3-Open model roster (6 organizations / 7 lineages) across
+# executors, write backbones, judges, generators, and embeddings (§13).
+# Execution strategy: Open-Weight Qwen First ($0 API validation) -> One-Shot Closed-API Sweep.
 
 executors:
+  # --- Closed-Weight Families (4) ---
   claude-haiku-5.5:
     family: anthropic
-    tier: cheap
+    weight_class: closed
+    tier: primary_grid
     litellm_model: anthropic/claude-haiku-5.5
     revision: "TBD_RECORD_AT_RUNTIME"
     decoding:
       temperature: 0.0
     pricing_key: claude-haiku-5.5
     prompt_alert_tokens: 100000
-    notes: "Primary grid executor; >100k prompt triggers high pricing tier and alert."
-
-  gpt-6-luna:
-    family: openai
-    tier: cheap
-    litellm_model: openai/gpt-6-luna
-    revision: "TBD_RECORD_AT_RUNTIME"
-    decoding:
-      temperature: 0.0
-    pricing_key: gpt-6-luna
-    notes: "Primary grid executor and primary write backbone; excluded from judge role."
-
-  gemini-3.5-flash-lite:
-    family: google
-    tier: cheap
-    litellm_model: gemini/gemini-3.5-flash-lite
-    revision: "TBD_RECORD_AT_RUNTIME"
-    decoding:
-      temperature: 0.0
-    pricing_key: gemini-3.5-flash-lite
-    notes: "Third family in primary grid; first cut from secondary controls if budget tightens."
-
-  deepseek-flash:
-    family: deepseek
-    tier: cheap
-    litellm_model: deepseek/deepseek-flash
-    revision: "V4.1-Flash-1017_VERIFY_AT_RUNTIME"
-    decoding:
-      temperature: 0.0
-      deepseek_thinking: false
-    pricing_key: deepseek-flash
-    offpeak_only: true
-    notes: "Thinking MUST be disabled (reasoning_tokens > 0 raises RuntimeError); run off-peak only."
+    notes: "Primary full-grid executor (S2+S3+S5+S7); >100k prompt triggers high pricing tier and alert."
 
   claude-sonnet-5.5:
     family: anthropic
+    weight_class: closed
     tier: frontier
     litellm_model: anthropic/claude-sonnet-5.5
     revision: "TBD_RECORD_AT_RUNTIME"
     decoding:
       temperature: 0.0
     pricing_key: claude-sonnet-5.5
-    notes: "Frontier subset executor (300 episodes on frozen included pairs); same family as Haiku for EX11 scale comparison."
+    notes: "Frontier subset executor (300 episodes on frozen included pairs), 30% Batch secondary judge, and pair builder; same family as Haiku for EX11 scale comparison."
 
+  gpt-6-luna:
+    family: openai
+    weight_class: closed
+    tier: primary_grid
+    litellm_model: openai/gpt-6-luna
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: gpt-6-luna
+    notes: "Primary full-grid executor (S2+S3+S5+S7) and S1 closed write backbone; excluded from judge role."
+
+  gemini-3.8-flash:
+    family: google
+    weight_class: closed
+    tier: primary_grid
+    litellm_model: gemini/gemini-3.8-flash
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: gemini-3.8-flash
+    price_tier_note: "2x price tier on/after 2027-01-01 ($1.50/$7.50 per 1M); complete Tier B seed gen before 2027-01-01."
+    notes: "Google closed S2/S3 executor (always report Tier A vs. Tier B stratified check since Gemini 3.8 Flash generates Tier B seeds)."
+
+  gemini-3.5-flash-lite:
+    family: google
+    weight_class: closed
+    tier: calibration
+    litellm_model: gemini/gemini-3.5-flash-lite
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: gemini-3.5-flash-lite
+    notes: "Calibrated in S0 72-episode WRL audit (100% CA_L, +62.5 pp delta-HA); optional cheap-tier fallback."
+
+  gemini-4-neon:
+    family: google
+    weight_class: closed
+    tier: frontier_optional
+    litellm_model: gemini/gemini-4-neon
+    revision: "TBD_RECORD_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+    pricing_key: null
+    notes: "Optional second frontier 300-episode S2 subset if API budget remains well below cap after primary sweep."
+
+  doubao-seed-2.1-pro:
+    family: bytedance
+    weight_class: closed
+    tier: primary_grid_gated
+    litellm_model: volcengine/doubao-seed-2.1-pro
+    revision: "TBD_RECORD_AT_RUNTIME"
+    fallback_model: glm-5.3-flash
+    wrl_gate_episodes: 24
+    decoding:
+      temperature: 0.0
+    pricing_key: null
+    notes: "Chinese proprietary S2 EN+ZH executor; gated by a 24-episode WRL smoke check before full sweep (fallback: GLM-5.3-Flash)."
+
+  # --- Open-Weight Families (3) ---
   qwen3-32b-awq:
     family: qwen
+    weight_class: open_weight
     tier: open_weight
     litellm_model: openai/Qwen/Qwen3-32B-AWQ
     api_base_env: VLLM_BASE_URL
@@ -70,6 +103,7 @@ executors:
     serve_script: infra/rtx5090_vllm_32b.sh
     rtx4080_serve_script: infra/rtx4080_vllm_32b.sh
     fallback_serve_script: infra/a100_vllm_32b.sh
+    optional_expansion_repo: Qwen/Qwen3.6-35B-A3B
     decoding:
       # Model card explicitly warns against greedy decoding for Qwen3
       do_sample: true
@@ -79,7 +113,35 @@ executors:
       seed: 42
       enable_thinking: false
     pricing_key: null
-    notes: "Self-hosted on cloud RTX 5090 32G (sm_120) via infra/rtx5090_vllm_32b.sh or RTX 4080 32G (sm_89) via infra/rtx4080_vllm_32b.sh (A100 fallback: infra/a100_vllm_32b.sh); fixed-seed sampling with thinking disabled."
+    notes: "Self-hosted 32 GB GPU ($0 API) via infra/rtx5090_vllm_32b.sh or infra/rtx4080_vllm_32b.sh (A100 fallback: infra/a100_vllm_32b.sh); fixed-seed sampling with thinking disabled. Optional Qwen/Qwen3.6-35B-A3B expansion after full Qwen validation."
+
+  deepseek-flash:
+    family: deepseek
+    weight_class: open_weight
+    tier: open_weight_api
+    litellm_model: deepseek/deepseek-flash
+    revision: "V4.1-Flash-1017_VERIFY_AT_RUNTIME"
+    decoding:
+      temperature: 0.0
+      deepseek_thinking: false
+    pricing_key: deepseek-flash
+    offpeak_only: true
+    notes: "Open-weight MoE API (S2 EN+ZH executor + 100% S1 primary judge). Thinking MUST be disabled (reasoning_tokens > 0 raises RuntimeError); run off-peak only."
+
+  gemma-4:
+    family: google_open
+    weight_class: open_weight
+    license: Apache-2.0
+    tier: open_weight_gated
+    litellm_model: openai/google/gemma-4-quantized
+    api_base_env: VLLM_BASE_URL
+    hf_repo: "google/gemma-4 (26B/31B quantized, pin SHA at deployment)"
+    revision: "TBD_PIN_AT_DEPLOYMENT"
+    wrl_gate_episodes: 24
+    decoding:
+      temperature: 0.0
+    pricing_key: null
+    notes: "Google open-weight Apache-2.0 S2 executor self-hosted on 32 GB GPU ($0 API); gated by a 24-episode WRL smoke check before full sweep."
 
 write_backbones:
   gpt-6-luna:
@@ -166,7 +228,8 @@ embeddings:
   local_default:
     model: BAAI/bge-m3
     provider: huggingface
-    revision: "TBD_PIN_HF_COMMIT"
+    revision: "5617a9f61b028005a4858fdac845db406aefb181"
     device: auto
+    serve_script: infra/serve_bge_m3_gpu.sh
     cost_usd: 0.0
-    notes: "Free local embedding model used for memory retrieval and alignment candidate recall."
+    notes: "Pinned FP16 GPU/local dense embedder (1024-dim, CLS + L2 norm); supports local RTX auto-FP16 or shared HTTP offload via infra/serve_bge_m3_gpu.sh."
