@@ -107,6 +107,8 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _MEETINGBANK_RE = re.compile(r"meetingbank|cc[- ]by[- ]nc[- ]sa", re.IGNORECASE)
+_GROUPASSIST_RE = re.compile(r"groupassist|cc[- ]by[- ]nc(?!\s*[- ]?sa\b)", re.IGNORECASE)
+_NC_ANY_RE = re.compile(r"meetingbank|groupassist|cc[- ]by[- ]nc", re.IGNORECASE)
 
 
 class AnonymityLeakError(RuntimeError):
@@ -160,13 +162,57 @@ def _check_license_separation(root: Path, rel_posix: str, text: str | None) -> l
     findings: list[Finding] = []
     if not rel_posix.startswith("data/release/"):
         return findings
+    # Isolated non-commercial subdirectories: enforce mutual separation between NC corpora
     if rel_posix.startswith("data/release/tier_c_meetingbank/"):
+        if "groupassist" in rel_posix.lower():
+            findings.append(
+                Finding(
+                    path=rel_posix,
+                    line=0,
+                    category="license_mixing",
+                    message="GroupAssistBench-derived file must reside strictly under data/release/tier_c_groupassist/ (CC-BY-NC-4.0).",
+                )
+            )
+        elif text is not None:
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if "groupassist" in line.lower():
+                    findings.append(
+                        Finding(
+                            path=rel_posix,
+                            line=idx,
+                            category="license_mixing",
+                            message="GroupAssistBench reference found inside tier_c_meetingbank/ directory.",
+                        )
+                    )
         return findings
-    # Top-level CC-BY license file itself does not contain MeetingBank data
+    if rel_posix.startswith("data/release/tier_c_groupassist/"):
+        if "meetingbank" in rel_posix.lower():
+            findings.append(
+                Finding(
+                    path=rel_posix,
+                    line=0,
+                    category="license_mixing",
+                    message="MeetingBank-derived file must reside strictly under data/release/tier_c_meetingbank/ (CC-BY-NC-SA-4.0).",
+                )
+            )
+        elif text is not None:
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if _MEETINGBANK_RE.search(line):
+                    findings.append(
+                        Finding(
+                            path=rel_posix,
+                            line=idx,
+                            category="license_mixing",
+                            message="MeetingBank / CC-BY-NC-SA reference found inside tier_c_groupassist/ directory.",
+                        )
+                    )
+        return findings
+    # Top-level CC-BY license file itself does not contain NC data
     if rel_posix == "data/release/LICENSE-CC-BY-4.0":
         return findings
 
-    if "meetingbank" in rel_posix.lower():
+    lower_rel = rel_posix.lower()
+    if "meetingbank" in lower_rel:
         findings.append(
             Finding(
                 path=rel_posix,
@@ -176,16 +222,26 @@ def _check_license_separation(root: Path, rel_posix: str, text: str | None) -> l
             )
         )
         return findings
+    if "groupassist" in lower_rel:
+        findings.append(
+            Finding(
+                path=rel_posix,
+                line=0,
+                category="license_mixing",
+                message="GroupAssistBench-derived file must reside strictly under data/release/tier_c_groupassist/ (CC-BY-NC-4.0).",
+            )
+        )
+        return findings
 
     if text is not None:
         for idx, line in enumerate(text.splitlines(), start=1):
-            if _MEETINGBANK_RE.search(line):
+            if _NC_ANY_RE.search(line):
                 findings.append(
                     Finding(
                         path=rel_posix,
                         line=idx,
                         category="license_mixing",
-                        message="CC-BY-NC-SA / MeetingBank reference found inside CC-BY-4.0 release directory.",
+                        message="CC-BY-NC / MeetingBank / GroupAssistBench reference found inside CC-BY-4.0 release directory.",
                     )
                 )
     return findings
@@ -304,6 +360,16 @@ def scan_tree(
                     line=0,
                     category="license_missing",
                     message="Missing CC-BY-NC-SA-4.0 license file in data/release/tier_c_meetingbank/.",
+                )
+            )
+        ga_dir = release_dir / "tier_c_groupassist"
+        if ga_dir.is_dir() and not (ga_dir / "LICENSE-CC-BY-NC-4.0").is_file():
+            findings.append(
+                Finding(
+                    path="data/release/tier_c_groupassist/LICENSE-CC-BY-NC-4.0",
+                    line=0,
+                    category="license_missing",
+                    message="Missing CC-BY-NC-4.0 license file in data/release/tier_c_groupassist/.",
                 )
             )
 

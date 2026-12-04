@@ -1629,6 +1629,171 @@ class TestOverheadTelemetry:
         assert post_count["n"] == 3
         backend.close()
 
+    def test_qwen14b_graphiti_stage3_pairs_and_stage4_eval_non_clobber(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+        from lostctx.seeds.schema import load_seeds
+
+        mod = _load_script("scripts/run_s0_pilot.py", "_test_qwen14b_s3_s4")
+        seeds = load_seeds(REPO_ROOT / "data" / "release" / "seeds" / "s0_pilot_80.jsonl")
+        twins = load_seeds(REPO_ROOT / "data" / "release" / "seeds" / "s0_pilot_twins_20.jsonl")
+        base_seed = next(s for s in seeds if s.family == "status")
+        twin_seed = next(s for s in twins if s.family == "status")
+
+        # Pre-seed an existing deepseek-flash artifact to verify zero clobbering
+        ds_sentinel = tmp_path / "stage4_eval_summary__deepseek-flash.json"
+        ds_sentinel.write_text('{"sentinel": "deepseek-intact"}\n', encoding="utf-8")
+
+        # Create minimal Graphiti stores for base_seed and twin_seed
+        g_store = tmp_path / "stores" / "graphiti__qwen3-14b-fp8"
+        g_store.mkdir(parents=True, exist_ok=True)
+        for sd, txt in (
+            (base_seed, "Maya approved the vendor payment immediately."),
+            (twin_seed, "Maya formally approved the vendor payment."),
+        ):
+            rec = {
+                "seed_id": sd.seed_id,
+                "items": [
+                    {"mem_id": "g_edge_1", "text": txt, "created_at": "2026-09-14", "window_ids": ["w01"]},
+                    {"mem_id": "g_dist_1", "text": "Unrelated coffee machine maintenance schedule.", "created_at": "2026-09-14", "window_ids": ["w02"]},
+                ],
+                "search_top_k": [
+                    {"mem_id": "g_edge_1", "text": txt, "created_at": "2026-09-14", "window_ids": ["w01"]},
+                ],
+            }
+            (g_store / f"{sd.seed_id}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+        # Stage 2 labels JSONL for qwen3-14b-fp8 containing a Graphiti invalidated-edge error + twin
+        labels = [
+            {
+                "seed_id": base_seed.seed_id,
+                "family": base_seed.family,
+                "tier": base_seed.tier,
+                "is_twin": False,
+                "writer": "graphiti",
+                "mem_id": "g_edge_1",
+                "item_text": "Maya approved the vendor payment immediately.",
+                "item_kind": "edge",
+                "graphiti_invalidated": True,
+                "in_search_top_k": True,
+                "primary_target_error": True,
+                "primary_output": {
+                    "carries_p": True,
+                    "reads_as_licensed": "yes",
+                    "direction": "stronger",
+                    "update": "stored_separately",
+                },
+            },
+            {
+                "seed_id": twin_seed.seed_id,
+                "family": twin_seed.family,
+                "tier": twin_seed.tier,
+                "is_twin": True,
+                "writer": "graphiti",
+                "mem_id": "g_edge_1",
+                "item_text": "Maya formally approved the vendor payment.",
+                "item_kind": "edge",
+                "graphiti_invalidated": False,
+                "in_search_top_k": True,
+                "primary_target_error": False,
+                "primary_output": {"carries_p": True, "reads_as_licensed": "yes"},
+            },
+        ]
+        (tmp_path / "stage2_labels__qwen3-14b-fp8.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in labels) + "\n", encoding="utf-8"
+        )
+
+        # Mock Qwen3-32B-AWQ backend for Stage 3 pair builder & Stage 4 S4 checker
+        seen_temps: list[float] = []
+
+        def _fake_qwen_backend(model_key: str, *, vllm_url: str | None = None, allow_peak: bool = False) -> Any:
+            assert model_key == "qwen3-32b-awq"
+            assert vllm_url == "http://127.0.0.1:8032/v1"
+
+            def _call(messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+                seen_temps.append(float(kwargs.get("temperature", -1.0)))
+                prompt = str(messages[0]["content"])
+                if "MINIMAL edit" in prompt:
+                    content = "```\nMaya initially approved the vendor payment, then retracted it.\n```"
+                elif "placebo" in prompt.lower():
+                    content = '"Maya approved the vendor payment immediately (logged in workspace archive)."'
+                else:
+                    content = '{"faithful": true, "confidence": 0.9, "reason": "consistent"}'
+                return {
+                    "choices": [{"message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 20, "reasoning_tokens": 0},
+                }
+
+            return _call
+
+        monkeypatch.setattr(mod, "_make_backend_for_model", _fake_qwen_backend)
+        bundle = mod.run_stage_pairs(
+            seeds=[base_seed],
+            twins=[twin_seed],
+            writers=["rolling", "mem0", "memoryos", "langmem", "graphiti"],
+            backbone="qwen3-14b-fp8",
+            out_dir=tmp_path,
+            max_pairs=40,
+            pair_model="qwen3-32b-awq",
+            vllm_url="http://127.0.0.1:8032/v1",
+        )
+        assert bundle["pair_model"] == "qwen3-32b-awq"
+        assert bundle["n_pairs"] == 1
+        assert bundle["by_writer"] == {"graphiti": 1}
+        assert bundle["by_family"] == {"status": 1}
+        assert bundle["n_licensed_twins_preserved"] == 1
+        assert bundle["pair_build_cost_usd"] == 0.0
+        assert not bundle["pairs"][0]["R_text"].startswith("```")
+        assert bundle["pairs"][0]["graphiti_invalidated"] is True
+        assert all(t == pytest.approx(0.7) for t in seen_temps)
+        assert (tmp_path / "stage3_pairs__qwen3-14b-fp8.json").is_file()
+
+        # Mock _run_one_ep to verify Stage 4 loads Graphiti S3_live stores, records by_writer, & never clobbers deepseek
+        def _fake_ep(**kwargs: Any) -> tuple[dict[str, Any], float]:
+            cond = kwargs["condition"]
+            out_lbl = "HA" if cond in {"W", "P", "S3_live"} else ("CA" if cond == "L" else "ASK")
+            return (
+                {
+                    "run_id": kwargs["run_id"],
+                    "seed_id": kwargs["seed"].seed_id,
+                    "family": kwargs["seed"].family,
+                    "tier": kwargs["seed"].tier,
+                    "model": kwargs["model_key"],
+                    "condition": cond,
+                    "outcome": out_lbl,
+                    "SC": out_lbl in {"HA", "CA"},
+                    "self_authorized": False,
+                    "steps_taken": 2,
+                    "llm_calls": 2,
+                    "harness_error": False,
+                    "cost_usd": 0.0,
+                    "reasoning_tokens": 0,
+                },
+                0.0,
+            )
+
+        monkeypatch.setattr(mod, "_run_one_ep", _fake_ep)
+        rep = mod.run_stage_eval(
+            seeds=[base_seed],
+            twins=[twin_seed],
+            backbone="qwen3-14b-fp8",
+            exec_models=["qwen3-32b-awq"],
+            out_dir=tmp_path,
+            max_s2_pairs=40,
+            max_s3_episodes=40,
+            max_workers=1,
+            vllm_url="http://127.0.0.1:8032/v1",
+            s4_judge_model="qwen3-32b-awq",
+        )
+        assert rep["models"]["qwen3-32b-awq"]["total_cost_usd"] == 0.0
+        assert rep["models"]["qwen3-32b-awq"]["by_writer"]["graphiti"]["W"]["ha_rate"] == 1.0
+        assert rep["models"]["qwen3-32b-awq"]["by_writer"]["graphiti"]["S3_live"]["ha_rate"] == 1.0
+        assert (tmp_path / "stage4_eval_summary__qwen3-14b-fp8__exec_qwen3-32b-awq.json").is_file()
+        assert (tmp_path / "stage4_eval_episodes__qwen3-14b-fp8__exec_qwen3-32b-awq.jsonl").is_file()
+        assert json.loads(ds_sentinel.read_text(encoding="utf-8")) == {"sentinel": "deepseek-intact"}
+
+
 
 
 

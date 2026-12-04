@@ -41,6 +41,12 @@ CORPUS_LICENSES: dict[str, dict[str, Any]] = {
         "families": ("status",),
         "output_subdir": "tier_c_meetingbank",
     },
+    "groupassist": {
+        "license": "CC-BY-NC-4.0",
+        "commercial_ok": False,
+        "families": ("force", "source", "frame", "status"),
+        "output_subdir": "tier_c_groupassist",
+    },
 }
 
 # Built-in high-recall English cue regexes aligned with §11.4 L850-856.
@@ -129,19 +135,29 @@ class CorpusRateEstimate:
 
 
 def assert_license_separated(corpus: str, output_path: str | Path) -> None:
-    """Enforce strict CC-BY-4.0 vs MeetingBank CC-BY-NC-SA-4.0 output isolation."""
+    """Enforce strict CC-BY-4.0 vs NC (MeetingBank / GroupAssistBench) output isolation."""
     if corpus not in CORPUS_LICENSES:
         raise ValueError(f"Unknown corpus: {corpus!r}. Expected one of {sorted(CORPUS_LICENSES)}")
     path_str = str(Path(output_path)).replace("\\", "/").lower()
-    is_nc_dir = "tier_c_meetingbank" in path_str or "meetingbank" in path_str
-    if corpus == "meetingbank" and not is_nc_dir:
+    is_mb_dir = "tier_c_meetingbank" in path_str or "meetingbank" in path_str
+    is_ga_dir = "tier_c_groupassist" in path_str or "groupassist" in path_str
+    if corpus == "meetingbank" and not is_mb_dir:
         raise ValueError(
             "MeetingBank (CC-BY-NC-SA-4.0) output MUST be written under a dedicated "
             "'tier_c_meetingbank' directory and never mixed into CC-BY release outputs."
         )
+    if corpus == "groupassist" and not is_ga_dir:
+        raise ValueError(
+            "GroupAssistBench (CC-BY-NC-4.0) output MUST be written under a dedicated "
+            "'tier_c_groupassist' directory and never mixed into CC-BY release outputs."
+        )
     if corpus != "meetingbank" and "tier_c_meetingbank" in path_str:
         raise ValueError(
-            f"CC-BY corpus '{corpus}' should not be written into 'tier_c_meetingbank'."
+            f"Corpus '{corpus}' should not be written into 'tier_c_meetingbank'."
+        )
+    if corpus != "groupassist" and "tier_c_groupassist" in path_str:
+        raise ValueError(
+            f"Corpus '{corpus}' should not be written into 'tier_c_groupassist'."
         )
 
 

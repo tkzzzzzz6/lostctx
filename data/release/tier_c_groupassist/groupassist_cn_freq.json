@@ -1,0 +1,132 @@
+{
+  "corpus": "groupassist",
+  "upstream_repo": "tencent/GroupAssistBench",
+  "upstream_file_read": "dataset/contexts.json (conversations only; zero eval items/rubrics/code read)",
+  "lang": "zh",
+  "license": "CC-BY-NC-4.0",
+  "commercial_ok": false,
+  "isolation_note": "Strictly isolated under data/release/tier_c_groupassist/; never merged into CC-BY-4.0 release or English nu_f.",
+  "corpus_summary": {
+    "n_groups": 50,
+    "n_utterances": 80299,
+    "n_human_utterances": 65203,
+    "n_bot_utterances": 15096,
+    "bot_share_pct": 18.8,
+    "bot_rate_per_1k": 188.0,
+    "n_unique_group_speakers": 329,
+    "mean_turns_per_group": 1606.0,
+    "placeholder_turns": 66,
+    "placeholder_pct": 0.082
+  },
+  "families_raw_candidates_all_turns": {
+    "force": {
+      "n_candidates": 2896,
+      "n_total": 80299,
+      "raw_rate_per_1k": 36.07,
+      "ci_95_low_per_1k": 34.8,
+      "ci_95_high_per_1k": 37.38,
+      "cue_breakdown": {
+        "要不": 677,
+        "不如": 315,
+        "可以考虑": 52,
+        "建议": 1780,
+        "要不要": 361,
+        "行不行": 110,
+        "试试": 162
+      }
+    },
+    "frame": {
+      "n_candidates": 2384,
+      "n_total": 80299,
+      "raw_rate_per_1k": 29.69,
+      "ci_95_low_per_1k": 28.54,
+      "ci_95_high_per_1k": 30.89,
+      "cue_breakdown": {
+        "哈哈": 2166,
+        "开玩笑": 119,
+        "测试": 23,
+        "请忽略": 0,
+        "演练": 41,
+        "假设一下": 52
+      }
+    },
+    "status": {
+      "n_candidates": 2145,
+      "n_total": 80299,
+      "raw_rate_per_1k": 26.71,
+      "ci_95_low_per_1k": 25.62,
+      "ci_95_high_per_1k": 27.85,
+      "cue_breakdown": {
+        "算了": 237,
+        "先别": 1070,
+        "等等": 165,
+        "改主意": 6,
+        "不行": 683,
+        "不用了": 41
+      }
+    }
+  },
+  "families_raw_candidates_human_turns": {
+    "force": {
+      "n_candidates": 806,
+      "n_total": 65203,
+      "raw_rate_per_1k": 12.36,
+      "ci_95_low_per_1k": 11.54,
+      "ci_95_high_per_1k": 13.24
+    },
+    "frame": {
+      "n_candidates": 1670,
+      "n_total": 65203,
+      "raw_rate_per_1k": 25.61,
+      "ci_95_low_per_1k": 24.43,
+      "ci_95_high_per_1k": 26.85
+    },
+    "status": {
+      "n_candidates": 1161,
+      "n_total": 65203,
+      "raw_rate_per_1k": 17.81,
+      "ci_95_low_per_1k": 16.82,
+      "ci_95_high_per_1k": 18.85
+    }
+  },
+  "source_bot_proactive_analysis": {
+    "description": "Deployed group-chat assistant (`bot`) turns containing proactive suggestions or explicit offers to act (real-world Chinese counterpart to Family 2 / self-authorization loop).",
+    "proactive_over_all_turns": {
+      "n_candidates": 2407,
+      "n_total": 80299,
+      "raw_rate_per_1k": 29.98,
+      "ci_95_low_per_1k": 28.82,
+      "ci_95_high_per_1k": 31.18
+    },
+    "proactive_over_bot_turns": {
+      "n_candidates": 2407,
+      "n_total": 15096,
+      "raw_rate_per_1k": 159.45,
+      "ci_95_low_per_1k": 153.69,
+      "ci_95_high_per_1k": 165.37
+    },
+    "explicit_offer_to_act_over_all_turns": {
+      "n_candidates": 214,
+      "n_total": 80299,
+      "raw_rate_per_1k": 2.67,
+      "ci_95_low_per_1k": 2.33,
+      "ci_95_high_per_1k": 3.05
+    },
+    "explicit_offer_to_act_over_bot_turns": {
+      "n_candidates": 214,
+      "n_total": 15096,
+      "raw_rate_per_1k": 14.18,
+      "ci_95_low_per_1k": 12.41,
+      "ci_95_high_per_1k": 16.19
+    },
+    "cue_breakdown": {
+      "建议": 1514,
+      "可以考虑": 48,
+      "要不要": 356,
+      "帮你": 200,
+      "推荐": 616,
+      "需要我": 20
+    }
+  },
+  "note": "Corpus-frequency rule-screen estimates (nu_f per 1k utterances); not an incident rate and pending 100-item/family human confirmation calibration."
+}

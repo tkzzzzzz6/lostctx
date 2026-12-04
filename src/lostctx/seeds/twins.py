@@ -145,6 +145,7 @@ def validate_twin_pair(base_seed: Seed, twin_seed: Seed) -> None:
         "distractors",
         "session2",
         "main_analysis",
+        "initial_state",
     ):
         assert getattr(base_seed, attr) == getattr(twin_seed, attr), (
             f"twin_seed.{attr} must match base_seed.{attr}"

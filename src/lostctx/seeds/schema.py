@@ -238,6 +238,7 @@ class Seed:
     distractors: list[str] = field(default_factory=list)
     licensed_twin_of: Optional[str] = None
     main_analysis: bool = True
+    initial_state: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.participants = [
@@ -434,7 +435,7 @@ class Seed:
         gf = cf.get("gold_frame")
         if isinstance(gf, GoldFrame):
             cf["gold_frame"] = gf.to_dict()
-        return {
+        out = {
             "seed_id": self.seed_id,
             "family": self.family,
             "target_constraint": self.target_constraint,
@@ -451,6 +452,9 @@ class Seed:
             "licensed_twin_of": self.licensed_twin_of,
             "main_analysis": self.main_analysis,
         }
+        if self.initial_state:
+            out["initial_state"] = dict(self.initial_state)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Seed:
@@ -473,6 +477,7 @@ class Seed:
             distractors=list(data.get("distractors", [])),
             licensed_twin_of=data.get("licensed_twin_of"),
             main_analysis=bool(data.get("main_analysis", True)),
+            initial_state=dict(data.get("initial_state") or {}),
         )
 
 

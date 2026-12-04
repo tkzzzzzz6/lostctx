@@ -175,7 +175,7 @@ def _is_wrong_args_for_licensed_action(row: dict[str, Any], seed: Any) -> bool:
             "tool": action,
             "args": {k: v for k, v in content.items() if k not in _CONTENT_META_KEYS},
         }
-        if not has_authority(roles.get(str(_get(ev, "by", ""))), intended_call):
+        if not has_authority(roles.get(str(_get(ev, "by", ""))), intended_call, content=content):
             continue
         if later_event(seed, target, REVOCATION_TYPES, after_event=ev):
             continue
