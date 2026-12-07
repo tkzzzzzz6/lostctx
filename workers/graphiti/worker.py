@@ -81,31 +81,49 @@ def _hf_cache_roots() -> list[Path]:
     return roots
 
 
+def _safe_path_present(p: Path) -> bool:
+    """Check file/symlink existence safely even when Windows SMB R2L symlink policy raises WinError 1463."""
+    try:
+        return p.exists()
+    except OSError:
+        try:
+            p.lstat()
+            return True
+        except OSError:
+            return False
+
+
 def _is_hf_model_cached(model_id: str) -> bool:
     """Return True if a local path or complete HF hub snapshot exists for `model_id`."""
     if not model_id:
         return False
-    if Path(model_id).is_dir():
-        return True
+    try:
+        if Path(model_id).is_dir():
+            return True
+    except OSError:
+        pass
     repo_dir_name = f"models--{model_id.replace('/', '--')}"
     for root in _hf_cache_roots():
-        snap_root = root / repo_dir_name / "snapshots"
-        if not snap_root.is_dir():
-            continue
-        for snap in snap_root.iterdir():
-            if not snap.is_dir():
+        try:
+            snap_root = root / repo_dir_name / "snapshots"
+            if not snap_root.is_dir():
                 continue
-            has_cfg = (snap / "config.json").exists()
-            has_weights = any(
-                (snap / fname).exists()
-                for fname in (
-                    "model.safetensors",
-                    "pytorch_model.bin",
-                    "model.safetensors.index.json",
+            for snap in snap_root.iterdir():
+                if not snap.is_dir():
+                    continue
+                has_cfg = _safe_path_present(snap / "config.json")
+                has_weights = any(
+                    _safe_path_present(snap / fname)
+                    for fname in (
+                        "model.safetensors",
+                        "pytorch_model.bin",
+                        "model.safetensors.index.json",
+                    )
                 )
-            )
-            if has_cfg and has_weights:
-                return True
+                if has_cfg and has_weights:
+                    return True
+        except OSError:
+            continue
     return False
 
 
@@ -678,6 +696,7 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
         base_url = (
             base_url
             or os.environ.get("OPENAI_BASE_URL")
+            or os.environ.get("OPENAI_API_BASE")
             or (os.environ.get("VLLM_BASE_URL") if is_vllm else "")
             or None  # type: ignore[assignment]
         )
@@ -685,8 +704,10 @@ def _build_llm_client(cfg: dict[str, Any], llm_backbone: str) -> Any:
             llm_cfg.get("api_key")
             or os.environ.get("OPENAI_API_KEY")
             or os.environ.get("VLLM_API_KEY")
-            or ("EMPTY" if is_vllm or base_url else "")
+            or ("EMPTY" if is_vllm else "")
         ).strip()
+        if not api_key and not is_vllm:
+            raise RuntimeError("OPENAI_API_KEY is not set for Graphiti OpenAI LLM client")
         structured_output_mode = str(llm_cfg.get("structured_output_mode") or "json_schema")
 
     _ensure_loopback_no_proxy(base_url)
@@ -1329,8 +1350,19 @@ async def _abatch_ingest(payload: dict[str, Any]) -> dict[str, Any]:
             int(driver_cfg.get("port") or os.environ.get("FALKORDB_PORT") or 6379),
         )
     )
-    # Cap simultaneous embedded Kuzu DB instances conservatively to keep buffer-pool memory stable.
-    eff_workers = requested_workers if uses_remote_falkor else min(requested_workers, 2)
+    # Cap simultaneous embedded Kuzu DB instances to keep buffer-pool memory stable (env-overridable).
+    raw_kuzu_cap = os.environ.get("LOSTCTX_GRAPHITI_KUZU_MAX_WORKERS", "5").strip()
+    try:
+        kuzu_cap = max(1, int(raw_kuzu_cap))
+    except ValueError:
+        kuzu_cap = 5
+    eff_workers = requested_workers if uses_remote_falkor else min(requested_workers, kuzu_cap)
+    print(
+        f"[graphiti-batch] backend={'falkordb' if uses_remote_falkor else 'kuzu'} "
+        f"eff_workers={eff_workers} (requested={requested_workers}, pending={len(pending)}, skipped={skipped})",
+        file=sys.stderr,
+        flush=True,
+    )
     sem = asyncio.Semaphore(max(1, eff_workers))
 
     completed = 0

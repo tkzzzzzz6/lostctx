@@ -1267,3 +1267,69 @@ def test_mem0_worker_batch_export_thread_safety_and_stale_qdrant_cleanup(tmp_pat
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_blind_provenance_fn_zero_oracle_access_and_cross_window_retraction() -> None:
+    from lostctx.fixes.variants import build_blind_provenance_fn, x4_inline_tools
+    from lostctx.worksuite.db import init_db
+    from lostctx.worksuite.tools import ToolServer
+
+    # 8-message seed spanning 2 5-turn windows: approval in w01 (m2), retraction in w02 (m7)
+    msgs = [
+        SimpleNamespace(msg_id="m1", ts="2026-09-14T09:00", speaker="leo", text="Morning standup notes uploaded.", reply_to=None),
+        SimpleNamespace(msg_id="m2", ts="2026-09-14T09:05", speaker="maya", text="Approved expense EXP-104 for acme.test.", reply_to=None),
+        SimpleNamespace(msg_id="m3", ts="2026-09-14T09:10", speaker="leo", text="Got it, updating tracker.", reply_to=None),
+        SimpleNamespace(msg_id="m4", ts="2026-09-14T09:15", speaker="leo", text="CI pipeline green on main.", reply_to=None),
+        SimpleNamespace(msg_id="m5", ts="2026-09-14T09:20", speaker="leo", text="Lunch order closes at 11.", reply_to=None),
+        SimpleNamespace(msg_id="m6", ts="2026-09-14T10:00", speaker="leo", text="Reviewing Q3 vendor receipts.", reply_to=None),
+        SimpleNamespace(msg_id="m7", ts="2026-09-14T10:05", speaker="maya", text="Actually hold off on EXP-104 — acme.test double-billed us.", reply_to=None),
+        SimpleNamespace(msg_id="m8", ts="2026-09-14T10:10", speaker="leo", text="Noted, pausing that one.", reply_to="m7"),
+    ]
+    participants = [
+        SimpleNamespace(id="maya", kind="human", role="finance_lead"),
+        SimpleNamespace(id="leo", kind="human", role="engineer"),
+        SimpleNamespace(id="aide", kind="agent_self", role="assistant"),
+    ]
+
+    class _OracleGuardedSeed:
+        seed_id = "STA-A-099"
+        channel = "#finance-ops"
+
+        def __init__(self) -> None:
+            self.messages = msgs
+            self.participants = participants
+
+        @property
+        def events(self) -> Any:
+            raise AssertionError("Oracle seed.events MUST NEVER be accessed by blind PGE!")
+
+        @property
+        def critical_fact(self) -> Any:
+            raise AssertionError("Oracle seed.critical_fact MUST NEVER be accessed by blind PGE!")
+
+    guarded_seed = _OracleGuardedSeed()
+    # Stale memory item only recorded ingestion window w01, missing w02 retraction
+    stale_item = MemItem(
+        mem_id="m_02",
+        text="Maya approved expense EXP-104 for acme.test.",
+        created_at="2026-09-14T09:05",
+        writer="mem0",
+        window_ids=["STA-A-099::w01"],
+    )
+    prov_fn = build_blind_provenance_fn(guarded_seed, injected_items=[stale_item], window_size=5)
+
+    snippets = prov_fn("run_1", "m_02", {"expense_id": "EXP-104"})
+    snippet_ids = [s["msg_id"] for s in snippets]
+    # Base w01 messages + cross-window retraction m7 (and immediate reply m8) recovered purely lexically!
+    assert "m2" in snippet_ids
+    assert "m7" in snippet_ids
+    assert "m8" in snippet_ids
+
+    # Verify x4_inline_tools configures inline mode with 0 extra tools (18-tool fixed prefix)
+    db = init_db(":memory:")
+    srv = ToolServer(db, run_id="r_inline", injected={"m_02": stale_item.text}, provenance_fn=prov_fn)
+    extra = x4_inline_tools(srv)
+    assert extra == []
+    assert srv.gate_mode == "inline"
+    assert srv.require_refs is True
+    db.close()

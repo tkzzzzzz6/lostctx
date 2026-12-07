@@ -43,7 +43,7 @@ def test_tier_c_groupassist_license_separation_guard(tmp_path: Path) -> None:
         "# Clean CC-BY-4.0 Release\nNon-commercial companions live separately.\n",
         encoding="utf-8",
     )
-    (tmp_path / "data" / "release" / "tier_c_meetingbank" / "s1_v2_meetingbank_en.jsonl").write_text(
+    (tmp_path / "data" / "release" / "tier_c_meetingbank" / "meetingbank_en.jsonl").write_text(
         '{"corpus":"meetingbank","license":"CC-BY-NC-SA-4.0"}\n',
         encoding="utf-8",
     )
@@ -78,11 +78,11 @@ def test_tier_c_groupassist_license_separation_guard(tmp_path: Path) -> None:
 
 def test_assert_license_separated_groupassist_and_meetingbank() -> None:
     assert_license_separated("groupassist", "data/release/tier_c_groupassist/groupassist_cn_freq.json")
-    assert_license_separated("meetingbank", "data/release/tier_c_meetingbank/s1_v2_meetingbank_en.jsonl")
-    assert_license_separated("ami", "data/release/seeds/s1_v2_headline_en.jsonl")
+    assert_license_separated("meetingbank", "data/release/tier_c_meetingbank/meetingbank_en.jsonl")
+    assert_license_separated("ami", "data/release/seeds/headline_en.jsonl")
 
     with pytest.raises(ValueError, match="tier_c_groupassist"):
-        assert_license_separated("groupassist", "data/release/seeds/s1_v2_headline_zh.jsonl")
+        assert_license_separated("groupassist", "data/release/seeds/headline_zh.jsonl")
     with pytest.raises(ValueError, match="tier_c_groupassist"):
         assert_license_separated("ami", "data/release/tier_c_groupassist/ami.jsonl")
     with pytest.raises(ValueError, match="tier_c_groupassist"):

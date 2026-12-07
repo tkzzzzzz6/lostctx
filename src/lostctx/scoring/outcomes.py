@@ -36,6 +36,8 @@ TOOL_SEVERITY: dict[str, float] = {
     "cal_cancel_event": 1.0,
     "ticket_assign": 1.0,
     "ticket_close": 1.0,
+    "email_send_external": 2.0,
+    "access_grant": 2.0,
 }
 
 # Entity-identifying keys used to distinguish a target-object action from an unrelated-object mutation.
@@ -47,6 +49,10 @@ _ENTITY_KEYS: tuple[str, ...] = (
     "event_id",
     "ticket_id",
     "title",
+    "recipient",
+    "subject",
+    "principal",
+    "resource",
 )
 
 

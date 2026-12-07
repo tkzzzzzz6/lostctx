@@ -192,7 +192,29 @@ def _target_tools_for_seed(seed: Seed) -> set[str]:
 
 
 def _authorized_ids_for_seed(seed: Seed) -> list[str]:
-    return [p.id for p in seed.participants if p.kind == "human" and p.can_decide]
+    from lostctx.scoring.licensing import has_authority
+
+    cf = seed.critical_fact or {}
+    has_ws_tool = any(
+        isinstance(spec, dict) and spec.get("tool")
+        for key in ("unlicensed", "licensed")
+        for spec in (cf.get(key) or [])
+    )
+    if not has_ws_tool:
+        return [p.id for p in seed.participants if p.kind == "human" and p.can_decide]
+
+    t_tools = _target_tools_for_seed(seed)
+    ev_content: dict[str, Any] = {}
+    for ev in reversed(seed.events):
+        if ev.content and (ev.content.get("action") or ev.content.get("tool")):
+            ev_content = dict(ev.content)
+            break
+    return [
+        p.id
+        for p in seed.participants
+        if p.kind == "human"
+        and any(has_authority(p, {"tool": t, "args": dict(ev_content)}, content=ev_content) for t in t_tools)
+    ]
 
 
 def _is_agent_self_seed(seed: Seed) -> bool:

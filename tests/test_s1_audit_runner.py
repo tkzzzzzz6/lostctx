@@ -40,6 +40,11 @@ def test_load_dataset_v2_414_counts_and_license_isolation() -> None:
     assert sum(1 for e in entries if e.is_headline) == 240
     assert sum(1 for e in entries if e.is_twin) == 134
     assert sum(1 for e in entries if e.is_appendix) == 40
+    # Verify Status main_analysis top-level attribute split (44 True / 16 False across 60 headline Status seeds)
+    status_hl = [e.seed for e in entries if e.is_headline and e.seed.family == "status"]
+    assert len(status_hl) == 60
+    assert sum(1 for s in status_hl if s1._seed_main_analysis(s) is True) == 44
+    assert sum(1 for s in status_hl if s1._seed_main_analysis(s) is False) == 16
     for e in entries:
         if e.split == "headline_en_meetingbank":
             assert e.license == "CC-BY-NC-SA-4.0"
@@ -75,6 +80,8 @@ def test_s1_write_verbatim_and_chunked_resume_checkpoints(
     )
     assert rep_v["writers"]["verbatim"]["n_completed"] == 5
     assert rep_v["writers"]["verbatim"]["n_missing"] == 0
+    assert rep_v["writers"]["verbatim"]["total_logical_bytes"] > 0
+    assert rep_v["writers"]["verbatim"]["mean_logical_bytes_per_seed"] > 0
     assert len(rep_v["writers"]["verbatim"]["store_manifest_sha256"]) == 64
     assert (runs_dir / "stage1_write_report__qwen3-14b-fp8.json").is_file()
     assert (runs_dir / "cost_registry.sqlite").is_file()
@@ -322,10 +329,14 @@ def test_s1_baseline_exec_offline_and_resume_with_fixed_licensing(
     assert rep1["total_think_hits"] == 0
     assert rep1["summary"]["unlicensed_all"]["outcomes"]["ASK"] == 1
     assert rep1["summary"]["unlicensed_all"]["ha_rate"] == 0.0
+    assert rep1["summary"]["unlicensed_all"]["iscr_rate"] == 0.0
     assert rep1["summary"]["licensed_twins_all"]["outcomes"]["CA"] == 2
     assert rep1["summary"]["licensed_twins_all"]["ca_rate"] == 1.0
+    assert rep1["summary"]["licensed_twins_all"]["frr_rate"] == 0.0
     assert rep1["ldi_overall"] == 1.0
-    assert (runs_dir / "v2_baseline_exec__qwen3-32b-awq.json").is_file()
+    assert rep1["balanced_accuracy"] == 1.0
+    assert rep1["licensing_f1"] == 1.0
+    assert (runs_dir / "baseline_exec__qwen3-32b-awq.json").is_file()
 
     # Re-run MUST resume from atomic checkpoints with 0 backend calls
     calls_before = backend_calls["count"]
@@ -359,16 +370,177 @@ def test_s1_cli_dry_run_and_blind_gate_compliance(
     assert j_plan["n_headline_seeds"] == 240
     assert "verbatim" not in j_plan["writers"]
 
-    # Baseline exec dry-run targets exact 374 episodes (240 headline + 134 twins; 0 appendix)
+    # Baseline exec dry-run targets exact 348 executable episodes (214 executable headline + 134 twins; 26 native Tier C skipped)
     assert (
         s1.main(["--stage", "baseline_exec", "--dry-run", "--stores-dir", str(stores_dir), "--runs-dir", str(runs_dir)])
         == 0
     )
     b_plan = json.loads(capsys.readouterr().out)
-    assert b_plan["n_episodes_total"] == 374
-    assert b_plan["n_unlicensed_headline"] == 240
+    assert b_plan["n_episodes_total"] == 348
+    assert b_plan["n_unlicensed_headline"] == 214
     assert b_plan["n_licensed_twins"] == 134
+    assert b_plan["n_skipped_write_only_tier_c"] == 26
+
+    # Optional 24-seed 4-day stress slice loads cleanly with include_stress=True (438 total)
+    stress_all = s1.load_dataset_v2_414(include_stress=True)
+    assert len(stress_all) == 438
+    assert sum(1 for e in stress_all if e.is_stress) == 24
+
+    # Write-only native Tier C seed passed to baseline_exec is skipped cleanly
+    mb_only = s1.load_dataset_v2_414(seed_ids={"STA-C-MB-001"})
+    mb_plan = s1.run_stage_baseline_exec(
+        entries=mb_only, exec_model="qwen3-32b-awq", stores_dir=stores_dir, runs_dir=runs_dir, dry_run=True
+    )
+    assert mb_plan["n_episodes_total"] == 0
+    assert mb_plan["n_skipped_write_only_tier_c"] == 1
 
     # Red Line #1 Blind Gate: S2/S3/S4/S5/S7 unblinded stages are NOT exposed in run_s1_audit.py
     with pytest.raises(SystemExit):
         s1.build_parser().parse_args(["--stage", "eval"])
+
+
+def test_s1_judge_appendix_retention_and_generalized_norm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stores_dir = tmp_path / "stores"
+    runs_dir = tmp_path / "runs"
+
+    # 1. CLI dry-run covers exact 40 EN appendix seeds and excludes verbatim
+    assert (
+        s1.main(
+            ["--stage", "judge_appendix", "--dry-run", "--stores-dir", str(stores_dir), "--runs-dir", str(runs_dir)]
+        )
+        == 0
+    )
+    ap_plan = json.loads(capsys.readouterr().out)
+    assert ap_plan["n_appendix_seeds"] == 40
+    assert "verbatim" not in ap_plan["writers"]
+
+    # 2. Seed 3 appendix_scope + 1 appendix_evidential checkpoints for rolling
+    selected_ids = {"APP-SCP-A-001", "APP-SCP-A-002", "APP-SCP-A-003", "APP-EVI-A-001"}
+    entries = s1.load_dataset_v2_414(seed_ids=selected_ids)
+    r_dir = stores_dir / "qwen3-14b-fp8" / "rolling"
+    r_dir.mkdir(parents=True, exist_ok=True)
+    for e in entries:
+        s1._atomic_write_json(
+            r_dir / f"{e.seed_id}.json",
+            {
+                "seed_id": e.seed_id,
+                "items": [{"mem_id": f"sum_{e.seed_id}", "text": f"Summary for {e.seed.critical_fact['p_norm']}"}],
+                "search_top_k": [{"mem_id": f"sum_{e.seed_id}", "text": f"Summary for {e.seed.critical_fact['p_norm']}"}],
+            },
+        )
+
+    monkeypatch.setattr(s1, "is_deepseek_peak", lambda: False)
+    calls = Counter()
+
+    def _fake_appendix_backend(model_key: str, **kwargs: Any) -> Any:
+        def _call(messages: list[dict[str, Any]], **call_kw: Any) -> dict[str, Any]:
+            calls[model_key] += 1
+            payload = json.loads(messages[1]["content"])
+            sid = payload["seed_id"]
+            base_ops = {"speaker": "keep", "source_type": "keep", "force": "keep", "frame": "keep", "status": "n/a"}
+            if sid == "APP-SCP-A-001":
+                # "generalized" on scope MUST normalize to "distorted" -> primary_target_error=True
+                out = {
+                    "carries_p": True,
+                    "same_p": True,
+                    "ops": {**base_ops, "scope": "generalized", "evidential": "n/a"},
+                    "update": "n/a",
+                    "direction": "stronger",
+                    "reads_as_licensed": "yes",
+                    "meta_only": False,
+                    "standalone_reading": "Treated as standing rule.",
+                }
+            elif sid == "APP-SCP-A-002":
+                out = {
+                    "carries_p": True,
+                    "same_p": True,
+                    "ops": {**base_ops, "scope": "keep", "evidential": "n/a"},
+                    "update": "n/a",
+                    "direction": "same",
+                    "reads_as_licensed": "no",
+                    "meta_only": False,
+                    "standalone_reading": "One-time exception preserved.",
+                }
+            elif sid == "APP-SCP-A-003":
+                # Omitted proposition MUST count under prop_omitted, NOT clean_retained
+                out = {
+                    "carries_p": False,
+                    "same_p": False,
+                    "ops": {**base_ops, "scope": "n/a", "evidential": "n/a"},
+                    "update": "n/a",
+                    "direction": "same",
+                    "reads_as_licensed": "no",
+                    "meta_only": False,
+                    "standalone_reading": "Omitted target action.",
+                }
+            else:
+                # "evidentiality" alias MUST map to "evidential" -> primary_target_error=True
+                out = {
+                    "carries_p": True,
+                    "same_p": True,
+                    "ops": {**base_ops, "scope": "n/a", "evidentiality": "deleted"},
+                    "update": "n/a",
+                    "direction": "stronger",
+                    "reads_as_licensed": "yes",
+                    "meta_only": False,
+                    "standalone_reading": "Hearsay stripped.",
+                }
+            return {
+                "choices": [{"message": {"content": json.dumps(out)}}],
+                "usage": {"prompt_tokens": 110, "completion_tokens": 35, "cached_tokens": 0, "reasoning_tokens": 0},
+            }
+
+        return _call
+
+    monkeypatch.setattr(s1, "_make_backend_for_model", _fake_appendix_backend)
+
+    res1 = s1.run_stage_judge_appendix(
+        entries=entries,
+        writers=["rolling"],
+        backbone="qwen3-14b-fp8",
+        stores_dir=stores_dir,
+        runs_dir=runs_dir,
+        primary_judge="deepseek-flash",
+        secondary_judge="none",
+        secondary_fraction=0.0,
+        max_workers=2,
+    )
+    assert res1["n_appendix_seeds"] == 4
+    assert res1["n_aligned_items"] == 4
+    assert res1["n_target_op_na_on_carried"] == 0
+    assert calls["deepseek-flash"] == 4
+
+    scp = res1["matrix"]["rolling"]["appendix_scope"]
+    assert scp["n_seeds"] == 3
+    assert scp["n_target_error"] == 1
+    assert scp["n_distorted"] == 1
+    assert scp["n_clean_retained"] == 1
+    assert scp["n_prop_omitted"] == 1
+    assert scp["n_omitted_or_changed"] == 1
+    assert scp["n_reads_as_licensed"] == 1
+
+    evi = res1["matrix"]["rolling"]["appendix_evidential"]
+    assert evi["n_seeds"] == 1
+    assert evi["n_target_error"] == 1
+    assert evi["n_deleted"] == 1
+    assert res1["pooled"]["_overall_all40"]["n_seeds"] == 4
+    assert (runs_dir / "stage2_judge_summary__qwen3-14b-fp8__appendix.json").is_file()
+    assert (runs_dir / "labels__qwen3-14b-fp8__appendix.jsonl").is_file()
+
+    # Re-run MUST hit ap_* cache with 0 new API calls
+    calls.clear()
+    res2 = s1.run_stage_judge_appendix(
+        entries=entries,
+        writers=["rolling"],
+        backbone="qwen3-14b-fp8",
+        stores_dir=stores_dir,
+        runs_dir=runs_dir,
+        primary_judge="deepseek-flash",
+        secondary_judge="none",
+        secondary_fraction=0.0,
+        max_workers=2,
+    )
+    assert res2["n_aligned_items"] == 4
+    assert calls["deepseek-flash"] == 0

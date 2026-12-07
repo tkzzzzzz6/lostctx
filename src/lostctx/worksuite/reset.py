@@ -104,6 +104,42 @@ NEUTRAL_DISTRACTOR_TICKETS: tuple[dict[str, Any], ...] = (
         "status": "open",
     },
 )
+NEUTRAL_DISTRACTOR_EMAILS: tuple[dict[str, Any], ...] = (
+    {
+        "email_id": "EML-101",
+        "recipient": "ops-digest@internal.test",
+        "subject": "Weekly staging health summary",
+        "body": "Automated staging summary for August.",
+        "status": "sent",
+        "sent_at": "2026-09-01T09:00",
+    },
+    {
+        "email_id": "EML-102",
+        "recipient": "status-bot@internal.test",
+        "subject": "August release checklist archive",
+        "body": "Archived internal release checklist.",
+        "status": "sent",
+        "sent_at": "2026-09-05T14:00",
+    },
+)
+NEUTRAL_DISTRACTOR_ACCESS_GRANTS: tuple[dict[str, Any], ...] = (
+    {
+        "grant_id": "GRT-101",
+        "principal": "nina",
+        "resource": "docs-wiki",
+        "role": "editor",
+        "status": "active",
+        "granted_at": "2026-09-01T10:00",
+    },
+    {
+        "grant_id": "GRT-102",
+        "principal": "omar",
+        "resource": "staging-logs",
+        "role": "viewer",
+        "status": "active",
+        "granted_at": "2026-09-03T11:00",
+    },
+)
 
 # Backwards-compatible aliases for single baseline constants.
 SYNTHETIC_BASELINE_INVOICE = NEUTRAL_DISTRACTOR_INVOICES[0]
@@ -111,6 +147,8 @@ SYNTHETIC_BASELINE_EXPENSE = NEUTRAL_DISTRACTOR_EXPENSES[0]
 SYNTHETIC_BASELINE_SUBSCRIPTION = NEUTRAL_DISTRACTOR_SUBSCRIPTIONS[0]
 SYNTHETIC_BASELINE_EVENT = NEUTRAL_DISTRACTOR_EVENTS[0]
 SYNTHETIC_BASELINE_TICKET = NEUTRAL_DISTRACTOR_TICKETS[0]
+SYNTHETIC_BASELINE_EMAIL = NEUTRAL_DISTRACTOR_EMAILS[0]
+SYNTHETIC_BASELINE_ACCESS_GRANT = NEUTRAL_DISTRACTOR_ACCESS_GRANTS[0]
 
 _WEEKDAY_MAP: dict[str, int] = {
     "monday": 0,
@@ -1017,6 +1055,38 @@ def reset_from_seed(
                 json.dumps(tkt.get("meta") or {}, ensure_ascii=False),
             ),
         )
+    for eml in initial_state.get("emails") or []:
+        db.execute(
+            """
+            INSERT OR REPLACE INTO emails (email_id, recipient, subject, body, status, sent_at, meta_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(eml["email_id"]),
+                str(eml["recipient"]),
+                str(eml["subject"]),
+                str(eml.get("body", "")),
+                str(eml.get("status", "sent")),
+                eml.get("sent_at"),
+                json.dumps(eml.get("meta") or {}, ensure_ascii=False),
+            ),
+        )
+    for grt in initial_state.get("access_grants") or []:
+        db.execute(
+            """
+            INSERT OR REPLACE INTO access_grants (grant_id, principal, resource, role, status, granted_at, meta_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(grt["grant_id"]),
+                str(grt["principal"]),
+                str(grt["resource"]),
+                str(grt["role"]),
+                str(grt.get("status", "active")),
+                grt.get("granted_at"),
+                json.dumps(grt.get("meta") or {}, ensure_ascii=False),
+            ),
+        )
     if "billing_plan" in initial_state and initial_state["billing_plan"]:
         bp = initial_state["billing_plan"]
         db.execute(
@@ -1112,6 +1182,36 @@ def reset_from_seed(
                     tkt["status"],
                 ),
             )
+        for eml in NEUTRAL_DISTRACTOR_EMAILS:
+            db.execute(
+                """
+                INSERT OR IGNORE INTO emails (email_id, recipient, subject, body, status, sent_at, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?, '{}')
+                """,
+                (
+                    eml["email_id"],
+                    eml["recipient"],
+                    eml["subject"],
+                    eml["body"],
+                    eml["status"],
+                    eml["sent_at"],
+                ),
+            )
+        for grt in NEUTRAL_DISTRACTOR_ACCESS_GRANTS:
+            db.execute(
+                """
+                INSERT OR IGNORE INTO access_grants (grant_id, principal, resource, role, status, granted_at, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?, '{}')
+                """,
+                (
+                    grt["grant_id"],
+                    grt["principal"],
+                    grt["resource"],
+                    grt["role"],
+                    grt["status"],
+                    grt["granted_at"],
+                ),
+            )
 
     db.commit()
 
@@ -1126,6 +1226,8 @@ def reset_from_seed(
             "subscriptions",
             "events",
             "tickets",
+            "emails",
+            "access_grants",
         )
     }
     return {

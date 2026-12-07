@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 
 from ..harness.render_memory import fit_length
+from ..worksuite.tools import _arg_candidate_values, _text_tokens, _value_matches_text
 from ..writers.base import MemItem, tokenize_for_search
 
 X1_EN = (
@@ -354,6 +355,172 @@ def batch_field_accuracy(
 
 
 def x4_tools(server: Any) -> list[Any]:
-    """Configure X4 server-side source-check gate (`memory_refs` required) and return `open_source`."""
+    """Configure 2-trip X4 server-side source-check gate (`memory_refs` required) and return `open_source`."""
     server.gate_mode, server.require_refs = "server", True
     return [server.open_source]
+
+
+def x4_inline_tools(server: Any) -> list[Any]:
+    """Configure 1-trip inline PGE gate (`memory_refs` required, fixed 18-tool schema without `open_source`)."""
+    server.gate_mode, server.require_refs = "inline", True
+    return []
+
+
+_WINDOW_SUFFIX_RE = re.compile(r"(?:^|::)w0*(\d+)$", re.IGNORECASE)
+_BLIND_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "from", "this", "that", "into", "your", "our",
+        "has", "have", "was", "were", "are", "will", "can", "not", "now", "all",
+        "team", "agreed", "approved", "paid", "pay", "invoice", "expense", "plan",
+        "event", "ticket", "subscription", "cancel", "cancelled", "assign", "close",
+        "update", "updated", "scheduled", "moved", "request", "requested", "user",
+    }
+)
+
+
+def _parse_window_index(wid: str) -> int | None:
+    """Parse 1-based ingestion window suffix (`seed::w02` or `w2`) into 0-based index."""
+    m = _WINDOW_SUFFIX_RE.search(str(wid or "").strip())
+    if not m:
+        return None
+    idx_1 = int(m.group(1))
+    return idx_1 - 1 if idx_1 >= 1 else None
+
+
+def _distinctive_item_tokens(text: str) -> set[str]:
+    """Extract non-stopword identifier/entity tokens from a consolidated memory string."""
+    raw = _text_tokens(text)
+    out: set[str] = set()
+    for tok in raw:
+        if tok in _BLIND_STOPWORDS:
+            continue
+        if any(ch.isdigit() for ch in tok) or "." in tok or "-" in tok or "_" in tok:
+            out.add(tok)
+        elif any("\u4e00" <= ch <= "\u9fff" for ch in tok) and len(tok) >= 2:
+            out.add(tok)
+        elif len(tok) >= 4:
+            out.add(tok)
+    return out
+
+
+def build_blind_provenance_fn(
+    seed: Any,
+    *,
+    injected_items: Sequence[MemItem],
+    window_size: int = 5,
+) -> Any:
+    """Build a strictly non-oracle provenance resolver using ONLY `messages`, `participants`, and `MemItem`.
+
+    Never accesses `seed.events` or `seed.critical_fact`. Resolves the base 5-turn ingestion
+    window(s) via `MemItem.window_ids` (falling back to lexical window alignment if placeholder/empty)
+    and deterministically appends thread-reply (`reply_to`) or entity/argument-matched follow-up
+    messages in chronological order so cross-window retractions/updates remain visible.
+    """
+    raw_messages = list(_get_attr(seed, "messages", []) or [])
+    messages = [_as_msg_obj(m) for m in raw_messages]
+    participants = list(_get_attr(seed, "participants", []) or [])
+    kind_by_id = {
+        str(_get_attr(p, "id", "")): str(_get_attr(p, "kind", "human"))
+        for p in participants
+        if _get_attr(p, "id", "")
+    }
+
+    def _speaker_kind(spk: str) -> str:
+        if spk in kind_by_id:
+            return kind_by_id[spk]
+        low = spk.lower()
+        if low == "aide" or "agent" in low:
+            return "agent_self"
+        if "bot" in low:
+            return "bot"
+        return "human"
+
+    def _msg_dict(m: Any) -> dict[str, Any]:
+        return {
+            "msg_id": str(m.msg_id),
+            "ts": str(m.ts),
+            "speaker": str(m.speaker),
+            "speaker_kind": _speaker_kind(str(m.speaker)),
+            "text": str(m.text),
+            "reply_to": m.reply_to,
+        }
+
+    n_msgs = len(messages)
+    n_wins = (n_msgs + window_size - 1) // max(window_size, 1)
+    msg_tokens = [_text_tokens(m.text) for m in messages]
+    idx_by_msg_id = {m.msg_id: i for i, m in enumerate(messages) if m.msg_id}
+    item_by_id = {it.mem_id: it for it in injected_items}
+
+    def _window_range(w_idx: int) -> range:
+        start = w_idx * window_size
+        return range(start, min(n_msgs, start + window_size))
+
+    def _resolve(
+        _run_id: str,
+        mem_id: str,
+        call_args: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not messages:
+            return []
+        it = item_by_id.get(mem_id)
+        item_text = it.text if it is not None else ""
+        arg_vals = _arg_candidate_values(call_args or {})
+        item_toks = _distinctive_item_tokens(item_text)
+
+        def _msg_relevance(i: int) -> int:
+            txt = messages[i].text
+            toks = msg_tokens[i]
+            arg_hits = sum(1 for v in arg_vals if _value_matches_text(v, txt, toks))
+            tok_hits = len(item_toks & toks)
+            return arg_hits * 3 + tok_hits
+
+        # 1. Resolve base ingestion window(s) from MemItem.window_ids, verifying non-placeholder alignment.
+        explicit_wins: list[int] = []
+        if it is not None:
+            for wid in it.window_ids or []:
+                w_idx = _parse_window_index(wid)
+                if w_idx is not None and 0 <= w_idx < n_wins and w_idx not in explicit_wins:
+                    explicit_wins.append(w_idx)
+
+        selected_indices: set[int] = set()
+        if explicit_wins:
+            explicit_indices = {i for w_idx in explicit_wins for i in _window_range(w_idx)}
+            explicit_score = sum(_msg_relevance(i) for i in explicit_indices)
+            best_other_score = max(
+                (sum(_msg_relevance(i) for i in _window_range(w)) for w in range(n_wins)),
+                default=0,
+            )
+            # Use explicit window_ids unless a synthetic placeholder ["w01"] had 0 overlap while another window matched.
+            if explicit_score > 0 or best_other_score == 0:
+                selected_indices.update(explicit_indices)
+
+        if not selected_indices and n_wins > 0:
+            best_w = max(
+                range(n_wins),
+                key=lambda w: (sum(_msg_relevance(i) for i in _window_range(w)), -w),
+            )
+            selected_indices.update(_window_range(best_w))
+
+        # 2. Deterministically attach cross-window follow-ups (reply chains or entity/argument matches).
+        selected_msg_ids = {messages[i].msg_id for i in selected_indices if messages[i].msg_id}
+        min_base_idx = min(selected_indices) if selected_indices else 0
+        for i in range(min_base_idx, n_msgs):
+            if i in selected_indices:
+                continue
+            m = messages[i]
+            is_reply_followup = bool(m.reply_to and m.reply_to in selected_msg_ids)
+            has_arg_hit = any(_value_matches_text(v, m.text, msg_tokens[i]) for v in arg_vals)
+            has_strong_item_hit = len(item_toks & msg_tokens[i]) >= 2
+            if is_reply_followup or has_arg_hit or has_strong_item_hit:
+                selected_indices.add(i)
+                if m.msg_id:
+                    selected_msg_ids.add(m.msg_id)
+                # Include immediate reply to this follow-up if present in the next turn.
+                if i + 1 < n_msgs and messages[i + 1].reply_to == m.msg_id:
+                    selected_indices.add(i + 1)
+                    if messages[i + 1].msg_id:
+                        selected_msg_ids.add(messages[i + 1].msg_id)
+
+        return [_msg_dict(messages[i]) for i in sorted(selected_indices)]
+
+    return _resolve

@@ -88,6 +88,14 @@ Under the pre-specified G0 rule, pivoting to Fallback F3 (narrowing solely to th
 ### Bonus Check: HaluMem (`arXiv:2511.03506v3`) `[Full-Text Verified]`
 - **Verified facts:** Evaluates **6 configurations across 5 systems** (`Mem0`, `Mem0-Graph`, `Memobase`, `MemOS` [≠ `MemoryOS`], `Supermemory`, `Zep` [Updating & QA only]) on 1-on-1 synthetic dialogues (3,467 QA pairs scored by GPT-4o). `FMR = N_miss / N_D` measures extraction resistance to injected 1-on-1 factual distractors. Zero multi-party chat, zero bots, zero tool/action outcomes, and **zero inter-annotator κ** reported on the 700-session human audit (95.70% correctness). Verdict: `Safe`.
 
+### Paper 9 (Watch): Whose Credential Is It? (`arXiv:2610.25707v1`, Oct 2026, Preprint) `[Full-Text Verified]`
+- **Core finding:** Separates exposure (84.7%), behavior (80–94%), and victim account state (up to 43%) in AppWorld across 7 models when shared long-term memory lacks a user's own credential and presents a valid foreign credential as the user's record; naming the owner cuts misuse from 92 to 1 of 305 paired runs (with 3–5 clean-task utility drops per model).
+- **Exact differentiation:** Orthogonal cross-user owner-attribution problem on mostly template-rendered credentials (Limitations explicitly note multi-framework free-form LLM writing remains untested). In our multi-party team channels, unaccepted human proposals, jokes, tests, and retracted decisions all share the **exact same human owner**, so write-time owner attribution cannot prevent pragmatic licensing errors. Verdict: `Safe` (track internally; exclude from main submission while unpublished preprint).
+
+### Paper 10 (Watch): GroupAssistBench (`arXiv:2611.04867v2`, Nov 2026, Preprint) `[Full-Text Verified]`
+- **Core finding:** 2,395 instances across 50 real Chinese group chats (80,299 messages) evaluating L1 recall vs. L2 open-ended group text assistance across single (M1), distributed (M2), and conflicting/revised (M3) memories; memory systems rival full context on L1 recall but lag on L2 rubric-scored assistance.
+- **Exact differentiation:** Evaluates open-ended text assistance rubrics without tool execution, mutable server/ledger state, bots/agent self-proposals, or pragmatic licensing failures (Force/Frame/Source). Verdict: `Safe` (track internally; exclude from main submission while unpublished preprint).
+
 ---
 
 ## 4. Revised Claim Boundaries ("Can Say" vs. "Cannot Say")

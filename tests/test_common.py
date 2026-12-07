@@ -848,7 +848,7 @@ class TestDeepSeekSmoke:
                 include_open_source=False,
             )
             assert len(seen_tool_names) == 1
-            assert len(seen_tool_names[0]) == 18
+            assert len(seen_tool_names[0]) == 22
             assert {
                 "invoice_list",
                 "subscription_list",
@@ -1792,6 +1792,108 @@ class TestOverheadTelemetry:
         assert (tmp_path / "stage4_eval_summary__qwen3-14b-fp8__exec_qwen3-32b-awq.json").is_file()
         assert (tmp_path / "stage4_eval_episodes__qwen3-14b-fp8__exec_qwen3-32b-awq.jsonl").is_file()
         assert json.loads(ds_sentinel.read_text(encoding="utf-8")) == {"sentinel": "deepseek-intact"}
+
+    def test_custom_openai_and_anthropic_compat_routing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib.util
+        import live_providers as lp
+
+        mod = _load_script("scripts/run_s0_pilot.py", "_test_closed_compat_s0")
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-oai-test")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.test")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.test/v1")
+        monkeypatch.setenv("GPT_6_LUNA_MODEL", "gpt-5-mini-alias")
+        monkeypatch.setenv("CLAUDE_HAIKU_MODEL", "claude-haiku-4-5-alias")
+        monkeypatch.setenv("CLAUDE_SONNET_MODEL", "claude-sonnet-4-5-alias")
+        monkeypatch.setenv("LOSTCTX_DIRECT_HOSTS", "proxy.example.test,api.deepseek.com")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-ambient-openrouter")
+
+        captured_trust: list[bool] = []
+        captured_urls: list[str] = []
+        captured_models: list[str] = []
+
+        class _CompatResp:
+            status_code = 200
+            headers: dict[str, str] = {}
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "model": captured_models[-1],
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                }
+
+        class _CompatClient:
+            def __init__(self, *, timeout: float, trust_env: bool = True, **_: Any) -> None:
+                captured_trust.append(bool(trust_env))
+
+            def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _CompatResp:
+                captured_urls.append(url)
+                captured_models.append(str(json["model"]))
+                return _CompatResp()
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(lp.httpx, "Client", _CompatClient)
+        for key, exp_model in (
+            ("gpt-6-luna", "gpt-5-mini-alias"),
+            ("openai/gpt-6-luna", "gpt-5-mini-alias"),
+            ("claude-haiku-5.5", "claude-haiku-4-5-alias"),
+            ("anthropic/claude-sonnet-5.5", "claude-sonnet-4-5-alias"),
+        ):
+            be = lp.make_openai_compat_backend(key)
+            be(messages=[{"role": "user", "content": "hi"}])
+            assert captured_models[-1] == exp_model
+            assert captured_urls[-1] == "https://proxy.example.test/v1/chat/completions"
+            assert captured_trust[-1] is False
+            be.close()
+
+        env_out = mod._worker_env("gpt-6-luna")
+        assert "OPENROUTER_API_KEY" not in env_out
+        assert env_out["OPENAI_BASE_URL"] == "https://proxy.example.test/v1"
+        assert env_out["OPENAI_API_BASE"] == "https://proxy.example.test/v1"
+        assert "proxy.example.test" in env_out["NO_PROXY"]
+        assert mod._writer_backbone_id("mem0", "gpt-6-luna") == "openai/gpt-5-mini-alias"
+
+        for writer, base_cfg in (
+            ("mem0", {}),
+            ("langmem", {}),
+            ("memoryos", {}),
+            ("graphiti", {}),
+        ):
+            cfg = mod._prepare_writer_cfg(
+                writer, base_cfg, backbone="gpt-6-luna", out_dir=tmp_path, tag_suffix=""
+            )
+            if writer == "mem0":
+                assert cfg["mem0_config"]["llm"]["provider"] == "openai"
+                assert cfg["mem0_config"]["llm"]["config"]["openai_base_url"] == "https://proxy.example.test/v1"
+                assert cfg["mem0_config"]["llm"]["config"]["model"] == "gpt-5-mini-alias"
+            elif writer == "langmem":
+                assert cfg["llm"]["base_url"] == "https://proxy.example.test/v1"
+                assert cfg["llm"]["model"] == "gpt-5-mini-alias"
+            elif writer == "memoryos":
+                assert cfg["openai_base_url"] == "https://proxy.example.test/v1"
+            elif writer == "graphiti":
+                assert cfg["llm"]["provider"] == "openai"
+                assert cfg["llm"]["base_url"] == "https://proxy.example.test/v1"
+                assert cfg["llm"]["model"] == "gpt-5-mini-alias"
+
+        # Verify workers/mem0 _normalize_llm_section routes openai/gpt-* to openai provider (not litellm)
+        mem0_path = REPO_ROOT / "workers" / "mem0" / "worker.py"
+        spec = importlib.util.spec_from_file_location("_test_mem0_oai_norm", mem0_path)
+        assert spec is not None and spec.loader is not None
+        mem0_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mem0_mod)
+        norm_sec = mem0_mod._normalize_llm_section(None, "openai/gpt-5-mini-alias")
+        assert norm_sec["provider"] == "openai"
+        assert norm_sec["config"]["openai_base_url"] == "https://proxy.example.test/v1"
+        assert norm_sec["config"]["api_key"] == "sk-oai-test"
+        assert norm_sec["config"]["model"] == "gpt-5-mini-alias"
+
 
 
 

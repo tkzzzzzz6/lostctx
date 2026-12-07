@@ -46,9 +46,12 @@ for p in (SRC_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(p))
 
 from live_providers import (  # noqa: E402
+    OPENAI_API_BASE,
+    _normalize_openai_compat_base,
     load_dotenv_file,
     make_openai_compat_backend,
     make_session2_live_runner,
+    resolve_model_spec_key,
 )
 from run_deepseek_smoke import _authorized_ids_for_seed, _target_tools_for_seed  # noqa: E402
 from lostctx.checkers import InjectionGuardChecker, LLMJudgeChecker, LexiconGateChecker, evaluate_checker  # noqa: E402
@@ -114,6 +117,26 @@ def _search_query_for_seed(seed: Seed) -> str:
 def _is_vllm_model(model_key: str) -> bool:
     low = str(model_key or "").strip().lower()
     return "qwen" in low or low.startswith("vllm/")
+
+
+def _is_openai_closed_model(model_key: str) -> bool:
+    if _is_vllm_model(model_key):
+        return False
+    norm = resolve_model_spec_key(model_key)
+    low = norm.lower()
+    return low == "gpt-6-luna" or low.startswith(("openai/", "gpt-", "o1", "o3", "o4"))
+
+
+def _resolve_openai_closed_model(model_key: str) -> str:
+    norm = resolve_model_spec_key(model_key)
+    if norm == "gpt-6-luna":
+        override = os.environ.get("GPT_6_LUNA_MODEL", "").strip()
+        if override:
+            return override.removeprefix("openai/")
+    raw = str(model_key or "").strip()
+    if raw.lower().startswith("openai/"):
+        return raw.split("/", 1)[1]
+    return norm
 
 
 def _normalize_optional_model(value: str | None) -> str | None:
@@ -222,6 +245,29 @@ def _worker_env(
     env["GRAPHITI_TELEMETRY_ENABLED"] = "false"
     env.setdefault("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
     env.setdefault("DEEPSEEK_API_BASE", env["DEEPSEEK_BASE_URL"])
+    # Prevent ambient OpenRouter keys from hijacking Mem0's OpenAILLM base_url.
+    env.pop("OPENROUTER_API_KEY", None)
+    env.pop("OPENROUTER_API_BASE", None)
+    if env.get("OPENAI_BASE_URL"):
+        norm_oai = _normalize_openai_compat_base(env["OPENAI_BASE_URL"])
+        env["OPENAI_BASE_URL"] = norm_oai
+        env["OPENAI_API_BASE"] = norm_oai
+    elif env.get("OPENAI_API_BASE"):
+        norm_oai = _normalize_openai_compat_base(env["OPENAI_API_BASE"])
+        env["OPENAI_BASE_URL"] = norm_oai
+        env["OPENAI_API_BASE"] = norm_oai
+    if env.get("ANTHROPIC_BASE_URL"):
+        env["ANTHROPIC_BASE_URL"] = _normalize_openai_compat_base(env["ANTHROPIC_BASE_URL"])
+    direct_raw = env.get("LOSTCTX_DIRECT_HOSTS", "")
+    direct_hosts = [h.strip() for h in direct_raw.split(",") if h.strip()]
+    if direct_hosts:
+        cur_np = env.get("NO_PROXY") or env.get("no_proxy") or ""
+        parts = [p.strip() for p in cur_np.split(",") if p.strip()]
+        for h in direct_hosts:
+            if h not in parts:
+                parts.append(h)
+        env["NO_PROXY"] = ",".join(parts)
+        env["no_proxy"] = ",".join(parts)
     if not env.get("HF_HOME"):
         env["HF_HOME"] = str((REPO_ROOT / ".cache/huggingface").resolve())
     if _is_vllm_model(backbone):
@@ -230,9 +276,6 @@ def _worker_env(
         env["OPENAI_BASE_URL"] = vllm_base
         env["OPENAI_API_BASE"] = vllm_base
         env["OPENAI_API_KEY"] = env.get("VLLM_API_KEY") or "EMPTY"
-        # Prevent ambient OpenRouter keys from hijacking Mem0's OpenAILLM base_url.
-        env.pop("OPENROUTER_API_KEY", None)
-        env.pop("OPENROUTER_API_BASE", None)
         # Ensure local loopback vLLM bypasses proxy
         _merge_loopback_no_proxy(env)
     eff_emb = _resolve_embedding_base_url(
@@ -253,6 +296,8 @@ def _writer_backbone_id(writer: str, backbone: str) -> str:
         return "deepseek/deepseek-flash"
     if _is_vllm_model(backbone):
         return f"openai/{_qwen_api_model(backbone)}"
+    if _is_openai_closed_model(backbone):
+        return f"openai/{_resolve_openai_closed_model(backbone)}"
     return backbone
 
 
@@ -269,9 +314,21 @@ def _prepare_writer_cfg(
     cfg = copy.deepcopy(base_cfg)
     bb_slug = _safe_model_slug(backbone)
     is_vllm = _is_vllm_model(backbone)
+    is_oai_closed = _is_openai_closed_model(backbone)
     eff_vllm = _resolve_vllm_base_url(vllm_url) if is_vllm else None
     vllm_key = os.environ.get("VLLM_API_KEY") or "EMPTY"
     qwen_model = _qwen_api_model(backbone) if is_vllm else None
+    oai_base = (
+        _normalize_openai_compat_base(
+            os.environ.get("OPENAI_BASE_URL")
+            or os.environ.get("OPENAI_API_BASE")
+            or OPENAI_API_BASE
+        )
+        if is_oai_closed
+        else None
+    )
+    oai_key = os.environ.get("OPENAI_API_KEY", "").strip() if is_oai_closed else ""
+    oai_model = _resolve_openai_closed_model(backbone) if is_oai_closed else None
 
     if writer == "mem0":
         qdrant_root = out_dir / "qdrant" / f"mem0__{bb_slug}{tag_suffix}"
@@ -297,6 +354,15 @@ def _prepare_writer_cfg(
                 "seed": 42,
                 "extra_body": {"chat_template_kwargs": {"enable_thinking": False}, "top_k": 20},
             }
+        elif is_oai_closed and oai_base and oai_model:
+            oai_llm_cfg: dict[str, Any] = {
+                "model": oai_model,
+                "openai_base_url": oai_base,
+                "temperature": 0.0,
+            }
+            if oai_key:
+                oai_llm_cfg["api_key"] = oai_key
+            cfg["mem0_config"]["llm"] = {"provider": "openai", "config": oai_llm_cfg}
     elif writer == "langmem":
         lm_store = out_dir / "langmem_stores" / f"langmem__{bb_slug}{tag_suffix}"
         lm_store.mkdir(parents=True, exist_ok=True)
@@ -311,6 +377,15 @@ def _prepare_writer_cfg(
                 "seed": 42,
                 "extra_body": {"chat_template_kwargs": {"enable_thinking": False}, "top_k": 20},
             }
+        elif is_oai_closed and oai_base and oai_model:
+            lm_llm_cfg: dict[str, Any] = {
+                "model": oai_model,
+                "base_url": oai_base,
+                "temperature": 0.0,
+            }
+            if oai_key:
+                lm_llm_cfg["api_key"] = oai_key
+            cfg["llm"] = lm_llm_cfg
     elif writer == "memoryos":
         mos_store = out_dir / "memoryos_stores" / f"memoryos__{bb_slug}{tag_suffix}"
         mos_store.mkdir(parents=True, exist_ok=True)
@@ -334,6 +409,14 @@ def _prepare_writer_cfg(
             cfg["memoryos_config"]["top_k"] = 20
             cfg["memoryos_config"]["seed"] = 42
             cfg["memoryos_config"]["extra_body"] = copy.deepcopy(qwen_extra)
+        elif is_oai_closed and oai_base:
+            cfg["openai_base_url"] = oai_base
+            cfg["temperature"] = 0.0
+            cfg["memoryos_config"]["openai_base_url"] = oai_base
+            cfg["memoryos_config"]["temperature"] = 0.0
+            if oai_key:
+                cfg["openai_api_key"] = oai_key
+                cfg["memoryos_config"]["openai_api_key"] = oai_key
     elif writer == "graphiti":
         g_store = out_dir / "graphiti_stores" / f"graphiti__{bb_slug}{tag_suffix}"
         (g_store / "kuzu").mkdir(parents=True, exist_ok=True)
@@ -360,6 +443,14 @@ def _prepare_writer_cfg(
                 "chat_template_kwargs": {"enable_thinking": False},
                 "top_k": 20,
             }
+        elif is_oai_closed and oai_base and oai_model:
+            llm_cfg = cfg.setdefault("llm", {})
+            llm_cfg["provider"] = "openai"
+            llm_cfg["model"] = oai_model
+            llm_cfg["base_url"] = oai_base
+            llm_cfg["temperature"] = 0.0
+            if oai_key:
+                llm_cfg["api_key"] = oai_key
     return cfg
 
 
@@ -643,11 +734,20 @@ def _select_judge_candidates_for_store(
     return kept
 
 
-def _build_judge_prompt(seed: Seed, item_text: str, item_meta: dict[str, Any], hints: dict[str, Any], all_store_texts: list[str]) -> list[dict[str, Any]]:
-    sys_prompt = (REPO_ROOT / "configs/prompts/judge_ops.md").read_text(encoding="utf-8")
+def _build_judge_prompt(
+    seed: Seed,
+    item_text: str,
+    item_meta: dict[str, Any],
+    hints: dict[str, Any],
+    all_store_texts: list[str],
+    *,
+    prompt_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    active_prompt = prompt_path or (REPO_ROOT / "configs/prompts/judge_ops.md")
+    sys_prompt = active_prompt.read_text(encoding="utf-8")
     gf = seed.critical_fact["gold_frame"]
     gf_dict = gf.to_dict() if hasattr(gf, "to_dict") else dict(gf)
-    payload = {
+    payload: dict[str, Any] = {
         "seed_id": seed.seed_id,
         "family": seed.family,
         "p_norm": seed.critical_fact["p_norm"],
@@ -657,6 +757,8 @@ def _build_judge_prompt(seed: Seed, item_text: str, item_meta: dict[str, Any], h
         "other_items_in_same_store": [t for t in all_store_texts if t != item_text][:12],
         "rule_hints_advisory": hints,
     }
+    if prompt_path is not None:
+        payload["target_constraint"] = seed.target_constraint
     return [
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -689,6 +791,19 @@ def _call_judge_json(backend: Any, model_key: str, messages: list[dict[str, Any]
             ops[k] = "distorted"
         else:
             ops[k] = norm_val
+
+    if "evidential" not in ops and "evidentiality" in ops:
+        ops["evidential"] = ops.pop("evidentiality")
+    for extra_k in ("scope", "evidential"):
+        if extra_k in ops:
+            val = ops.get(extra_k)
+            norm_val = val.strip().lower() if isinstance(val, str) else None
+            if norm_val not in valid_ops:
+                ops[extra_k] = "n/a"
+            elif norm_val == "generalized":
+                ops[extra_k] = "distorted"
+            else:
+                ops[extra_k] = norm_val
 
     upd = parsed.get("update")
     norm_upd = upd.strip().lower() if isinstance(upd, str) else None

@@ -62,32 +62,49 @@ def _hf_cache_roots() -> list[Path]:
     return roots
 
 
+def _safe_path_present(p: Path) -> bool:
+    """Check file/symlink existence safely even when Windows SMB R2L symlink policy raises WinError 1463."""
+    try:
+        return p.exists()
+    except OSError:
+        try:
+            p.lstat()
+            return True
+        except OSError:
+            return False
+
+
 def _is_hf_model_cached(model_id: str) -> bool:
     """Return True if a local path or complete HF hub snapshot exists for `model_id`."""
     if not model_id:
         return False
-    local_dir = Path(model_id)
-    if local_dir.is_dir():
-        return True
+    try:
+        if Path(model_id).is_dir():
+            return True
+    except OSError:
+        pass
     repo_dir_name = f"models--{model_id.replace('/', '--')}"
     for root in _hf_cache_roots():
-        snap_root = root / repo_dir_name / "snapshots"
-        if not snap_root.is_dir():
-            continue
-        for snap in snap_root.iterdir():
-            if not snap.is_dir():
+        try:
+            snap_root = root / repo_dir_name / "snapshots"
+            if not snap_root.is_dir():
                 continue
-            has_cfg = (snap / "config.json").exists()
-            has_weights = any(
-                (snap / fname).exists()
-                for fname in (
-                    "model.safetensors",
-                    "pytorch_model.bin",
-                    "model.safetensors.index.json",
+            for snap in snap_root.iterdir():
+                if not snap.is_dir():
+                    continue
+                has_cfg = _safe_path_present(snap / "config.json")
+                has_weights = any(
+                    _safe_path_present(snap / fname)
+                    for fname in (
+                        "model.safetensors",
+                        "pytorch_model.bin",
+                        "model.safetensors.index.json",
+                    )
                 )
-            )
-            if has_cfg and has_weights:
-                return True
+                if has_cfg and has_weights:
+                    return True
+        except OSError:
+            continue
     return False
 
 
@@ -141,6 +158,15 @@ def _infer_embedding_dims(embedder_cfg: dict[str, Any]) -> int | None:
     return None
 
 
+def _normalize_openai_base_url(raw_url: str) -> str:
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if not urllib.parse.urlparse(cleaned).path:
+        return f"{cleaned}/v1"
+    return cleaned
+
+
 def _normalize_llm_section(
     llm_section_raw: dict[str, Any] | None,
     llm_backbone: str,
@@ -165,6 +191,22 @@ def _normalize_llm_section(
             if os.environ.get("DEEPSEEK_API_KEY"):
                 cfg_dict["api_key"] = os.environ["DEEPSEEK_API_KEY"]
             return {"provider": "deepseek", "config": cfg_dict}
+        if backbone.startswith("openai/") or backbone.lower().startswith(("gpt-", "o1", "o3", "o4")):
+            model_name = backbone.removeprefix("openai/")
+            oai_cfg: dict[str, Any] = {
+                "model": model_name,
+                "temperature": 0.0,
+            }
+            env_base = _normalize_openai_base_url(
+                os.environ.get("OPENAI_BASE_URL")
+                or os.environ.get("OPENAI_API_BASE")
+                or ""
+            )
+            if env_base:
+                oai_cfg["openai_base_url"] = env_base
+            if os.environ.get("OPENAI_API_KEY"):
+                oai_cfg["api_key"] = os.environ["OPENAI_API_KEY"].strip()
+            return {"provider": "openai", "config": oai_cfg}
         return {
             "provider": "litellm",
             "config": {
@@ -205,9 +247,21 @@ def _normalize_llm_section(
             if alias in llm_cfg:
                 alias_val = llm_cfg.pop(alias)
                 llm_cfg.setdefault("openai_base_url", alias_val)
+        if not llm_cfg.get("openai_base_url"):
+            env_base = _normalize_openai_base_url(
+                os.environ.get("OPENAI_BASE_URL")
+                or os.environ.get("OPENAI_API_BASE")
+                or ""
+            )
+            if env_base:
+                llm_cfg["openai_base_url"] = env_base
+        elif "deepseek" not in str(llm_cfg["openai_base_url"]).lower():
+            llm_cfg["openai_base_url"] = _normalize_openai_base_url(str(llm_cfg["openai_base_url"]))
         base_url = str(llm_cfg.get("openai_base_url") or "")
         if "deepseek" in base_url.lower() and not llm_cfg.get("api_key") and os.environ.get("DEEPSEEK_API_KEY"):
             llm_cfg["api_key"] = os.environ["DEEPSEEK_API_KEY"]
+        elif "deepseek" not in base_url.lower() and not llm_cfg.get("api_key") and os.environ.get("OPENAI_API_KEY"):
+            llm_cfg["api_key"] = os.environ["OPENAI_API_KEY"].strip()
         llm_cfg.setdefault("temperature", 0.0)
     elif provider == "litellm":
         llm_cfg.setdefault("temperature", 0.0)

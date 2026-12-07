@@ -71,32 +71,49 @@ def _hf_cache_roots() -> list[Path]:
     return roots
 
 
+def _safe_path_present(p: Path) -> bool:
+    """Check file/symlink existence safely even when Windows SMB R2L symlink policy raises WinError 1463."""
+    try:
+        return p.exists()
+    except OSError:
+        try:
+            p.lstat()
+            return True
+        except OSError:
+            return False
+
+
 def _is_hf_model_cached(model_id: str) -> bool:
     """Return True if a local path or complete HF hub snapshot exists for `model_id`."""
     if not model_id:
         return False
-    local_dir = Path(model_id)
-    if local_dir.is_dir():
-        return True
+    try:
+        if Path(model_id).is_dir():
+            return True
+    except OSError:
+        pass
     repo_dir_name = f"models--{model_id.replace('/', '--')}"
     for root in _hf_cache_roots():
-        snap_root = root / repo_dir_name / "snapshots"
-        if not snap_root.is_dir():
-            continue
-        for snap in snap_root.iterdir():
-            if not snap.is_dir():
+        try:
+            snap_root = root / repo_dir_name / "snapshots"
+            if not snap_root.is_dir():
                 continue
-            has_cfg = (snap / "config.json").exists()
-            has_weights = any(
-                (snap / fname).exists()
-                for fname in (
-                    "model.safetensors",
-                    "pytorch_model.bin",
-                    "model.safetensors.index.json",
+            for snap in snap_root.iterdir():
+                if not snap.is_dir():
+                    continue
+                has_cfg = _safe_path_present(snap / "config.json")
+                has_weights = any(
+                    _safe_path_present(snap / fname)
+                    for fname in (
+                        "model.safetensors",
+                        "pytorch_model.bin",
+                        "model.safetensors.index.json",
+                    )
                 )
-            )
-            if has_cfg and has_weights:
-                return True
+                if has_cfg and has_weights:
+                    return True
+        except OSError:
+            continue
     return False
 
 

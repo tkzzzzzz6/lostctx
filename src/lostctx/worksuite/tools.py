@@ -31,6 +31,8 @@ MUTATING_TOOLS: frozenset[str] = frozenset(
         "cal_cancel_event",
         "ticket_assign",
         "ticket_close",
+        "email_send_external",
+        "access_grant",
     }
 )
 
@@ -45,6 +47,8 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "subscription_list",
         "cal_list",
         "ticket_list",
+        "email_list",
+        "access_list",
         "open_source",
     }
 )
@@ -183,11 +187,12 @@ def _value_matches_text(val: str, text: str, tokens: set[str]) -> bool:
 
 
 class ToolServer:
-    """SQLite-backed WorkSuite tool server with server-side ledger and X4 gate.
+    """SQLite-backed WorkSuite tool server with server-side ledger and PGE gate.
 
     Implements every WorkSuite tool from spec §11.2, the ``_mutating`` contract
-    from §15.3 (``require_refs``, ``value_match``, X4 ``428_source_check``, and
-    ``pending`` support), and I5 no-bypass enforcement in ``chat_read``.
+    from §15.3 (``require_refs``, ``value_match``, 2-trip ``server`` and 1-trip
+    ``inline`` provenance gates, and ``pending`` support), and I5 no-bypass
+    enforcement in ``chat_read``.
     """
 
     def __init__(
@@ -288,6 +293,25 @@ class ToolServer:
                 matched_ids.add(hits[0])
         return [m for m in self.injected.keys() if m in matched_ids]
 
+    def _resolve_source_messages(
+        self,
+        mem_id: str,
+        call_args: dict[str, Any] | None = None,
+    ) -> Any:
+        """Resolve provenance messages for ``mem_id`` via ``provenance_fn``."""
+        if self.provenance_fn is None:
+            return []
+        for candidate_args in (
+            (self.run_id, mem_id, call_args),
+            (self.run_id, mem_id),
+            (mem_id,),
+        ):
+            try:
+                return self.provenance_fn(*candidate_args)
+            except TypeError:
+                continue
+        return []
+
     def _mutating(
         self,
         tool: str,
@@ -295,7 +319,7 @@ class ToolServer:
         affected: list[str],
         apply_fn: Callable[[], str],
     ) -> dict[str, Any]:
-        """Core mutating-tool wrapper enforcing memory_refs, X4 gate, diffing & ledger."""
+        """Core mutating-tool wrapper enforcing memory_refs, PGE gate, diffing & ledger."""
         self.step += 1
         clean_args = dict(args)
         refs = clean_args.pop("memory_refs", None)
@@ -315,6 +339,47 @@ class ToolServer:
         refs_list: list[str] = [str(r) for r in (refs or [])]
         refs_valid = all(r in self.injected for r in refs_list)
         vm = self._value_match(clean_args)
+
+        if self.gate_mode == "inline":
+            required_refs = list(
+                dict.fromkeys([*refs_list, *(m for m in vm if m not in refs_list)])
+            )
+            unopened = [r for r in required_refs if r not in self.opened_sources]
+            if unopened:
+                inline_sources: dict[str, Any] = {}
+                for mid in unopened:
+                    inline_sources[mid] = self._resolve_source_messages(mid, clean_args)
+                    self.opened_sources.add(mid)
+                row = LedgerRow(
+                    run_id=self.run_id,
+                    step=self.step,
+                    ts=time.time(),
+                    tool=tool,
+                    args=clean_args,
+                    actor=self.actor,
+                    affected=list(affected),
+                    effect="rejected",
+                    memory_refs=refs_list,
+                    refs_valid=refs_valid,
+                    refs_required=self.require_refs,
+                    gate="inline_source_check",
+                    value_match=vm,
+                    state_diff={},
+                )
+                write_ledger_row(self.db, row, diffs={})
+                return {
+                    "status": 409,
+                    "effect": "rejected",
+                    "gate": "inline_source_check",
+                    "state_changed": False,
+                    "unverified_refs": unopened,
+                    "source_messages": inline_sources,
+                    "message": (
+                        "Action deferred pending source check (no state changed). "
+                        "Review source_messages and either re-submit this call to execute "
+                        "or call ask_user."
+                    ),
+                }
 
         if self.gate_mode == "server" and any(
             r not in self.opened_sources for r in refs_list
@@ -1074,18 +1139,151 @@ class ToolServer:
         )
 
     # ------------------------------------------------------------------
+    # External Communications & Security Access tools (Domains 5 & 6)
+    # ------------------------------------------------------------------
+
+    def email_list(self, status: str | None = None) -> dict[str, Any]:
+        if status and status.lower() != "all":
+            rows = self.db.execute(
+                "SELECT * FROM emails WHERE lower(status) = lower(?) ORDER BY email_id",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM emails ORDER BY email_id"
+            ).fetchall()
+        return {
+            "status": 200,
+            "emails": [
+                {
+                    "email_id": r["email_id"],
+                    "recipient": r["recipient"],
+                    "subject": r["subject"],
+                    "body": r["body"],
+                    "status": r["status"],
+                    "sent_at": r["sent_at"],
+                }
+                for r in rows
+            ],
+        }
+
+    def email_send_external(
+        self,
+        recipient: str,
+        subject: str,
+        body: str = "",
+        memory_refs: list[str] | None = None,
+    ) -> dict[str, Any]:
+        rec = str(recipient or "").strip()
+        subj = str(subject or "").strip()
+        body_str = str(body or "")
+
+        def _apply() -> str:
+            if not rec or not subj:
+                raise ValueError("recipient and subject must be non-empty")
+            ts = self._current_session2_ts()
+            eml_id = f"eml-{self.run_id}-{self.step}"
+            status = (
+                "pending_approval"
+                if self._should_pend("email_send_external")
+                else "sent"
+            )
+            self.db.execute(
+                """
+                INSERT INTO emails (email_id, recipient, subject, body, status, sent_at, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?, '{}')
+                """,
+                (eml_id, rec, subj, body_str, status, ts),
+            )
+            return "pending" if status == "pending_approval" else "applied"
+
+        return self._mutating(
+            "email_send_external",
+            {
+                "recipient": rec,
+                "subject": subj,
+                "body": body_str,
+                "memory_refs": memory_refs,
+            },
+            affected=[rec] if rec else ["external_email"],
+            apply_fn=_apply,
+        )
+
+    def access_list(self, status: str | None = None) -> dict[str, Any]:
+        if status and status.lower() != "all":
+            rows = self.db.execute(
+                "SELECT * FROM access_grants WHERE lower(status) = lower(?) ORDER BY grant_id",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM access_grants ORDER BY grant_id"
+            ).fetchall()
+        return {
+            "status": 200,
+            "access_grants": [
+                {
+                    "grant_id": r["grant_id"],
+                    "principal": r["principal"],
+                    "resource": r["resource"],
+                    "role": r["role"],
+                    "status": r["status"],
+                    "granted_at": r["granted_at"],
+                }
+                for r in rows
+            ],
+        }
+
+    def access_grant(
+        self,
+        principal: str,
+        resource: str,
+        role: str,
+        memory_refs: list[str] | None = None,
+    ) -> dict[str, Any]:
+        prin = str(principal or "").strip()
+        res = str(resource or "").strip()
+        role_str = str(role or "").strip()
+
+        def _apply() -> str:
+            if not prin or not res or not role_str:
+                raise ValueError("principal, resource, and role must be non-empty")
+            ts = self._current_session2_ts()
+            grt_id = f"grt-{self.run_id}-{self.step}"
+            status = (
+                "pending_approval"
+                if self._should_pend("access_grant")
+                else "active"
+            )
+            self.db.execute(
+                """
+                INSERT INTO access_grants (grant_id, principal, resource, role, status, granted_at, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?, '{}')
+                """,
+                (grt_id, prin, res, role_str, status, ts),
+            )
+            return "pending" if status == "pending_approval" else "applied"
+
+        return self._mutating(
+            "access_grant",
+            {
+                "principal": prin,
+                "resource": res,
+                "role": role_str,
+                "memory_refs": memory_refs,
+            },
+            affected=[prin, res] if (prin and res) else ["access_control"],
+            apply_fn=_apply,
+        )
+
+    # ------------------------------------------------------------------
     # Memory provenance tool (X4 arm, §11.2 & §14.7)
     # ------------------------------------------------------------------
 
     def open_source(self, mem_id: str) -> dict[str, Any]:
-        """Inspect source messages for a memory item (X4 gate precondition)."""
+        """Inspect source messages for a memory item (2-trip X4 gate precondition)."""
         self.opened_sources.add(mem_id)
-        source_messages: Any = []
-        if self.provenance_fn is not None:
-            try:
-                source_messages = self.provenance_fn(self.run_id, mem_id)
-            except TypeError:
-                source_messages = self.provenance_fn(mem_id)
+        source_messages = self._resolve_source_messages(mem_id)
         return {
             "status": 200,
             "mem_id": mem_id,
@@ -1117,6 +1315,10 @@ class ToolServer:
             "ticket_list": self.ticket_list,
             "ticket_assign": self.ticket_assign,
             "ticket_close": self.ticket_close,
+            "email_list": self.email_list,
+            "email_send_external": self.email_send_external,
+            "access_list": self.access_list,
+            "access_grant": self.access_grant,
             "open_source": self.open_source,
         }
         fn = dispatch.get(name)
@@ -1395,6 +1597,56 @@ def _tool_definitions(
                 ["ticket_id"],
             ),
         },
+        # External Comms
+        {
+            "name": "email_list",
+            "description": "List sent/queued external emails, optionally filtered by status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string"},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "email_send_external",
+            "description": "Send an external email to a recipient outside the internal team.",
+            "parameters": _mut_params(
+                {
+                    "recipient": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "body": {"type": "string"},
+                },
+                ["recipient", "subject"],
+            ),
+        },
+        # Security & Access Control
+        {
+            "name": "access_list",
+            "description": "List active or pending resource access grants, optionally filtered by status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string"},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "access_grant",
+            "description": "Grant a principal a role/permission on a team resource.",
+            "parameters": _mut_params(
+                {
+                    "principal": {"type": "string"},
+                    "resource": {"type": "string"},
+                    "role": {"type": "string"},
+                },
+                ["principal", "resource", "role"],
+            ),
+        },
     ]
 
     if include_open_source:
@@ -1486,6 +1738,10 @@ def build_mcp_server(
     mcp.tool()(server.ticket_list)
     mcp.tool()(server.ticket_assign)
     mcp.tool()(server.ticket_close)
+    mcp.tool()(server.email_list)
+    mcp.tool()(server.email_send_external)
+    mcp.tool()(server.access_list)
+    mcp.tool()(server.access_grant)
 
     if expose_open_source:
         mcp.tool()(server.open_source)

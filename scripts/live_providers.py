@@ -16,6 +16,7 @@ import atexit
 import json
 import os
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,9 +27,64 @@ from lostctx.harness.session2 import RunnerTurn
 
 DEEPSEEK_API_BASE = "https://api.deepseek.com/v1"
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+OPENAI_API_BASE = "https://api.openai.com/v1"
+ANTHROPIC_OPENAI_BASE = "https://api.anthropic.com/v1"
+
+
+def _normalize_openai_compat_base(raw_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL, appending /v1 only when path is empty."""
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urllib.parse.urlparse(cleaned)
+    if not parsed.path:
+        return f"{cleaned}/v1"
+    return cleaned
+
+
+def _should_bypass_env_proxy(base_url: str) -> bool:
+    """Return True for loopback hosts or hosts listed in LOSTCTX_DIRECT_HOSTS."""
+    parsed = urllib.parse.urlparse(str(base_url or "").strip())
+    host = (parsed.hostname or "").strip().lower()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    direct_raw = os.environ.get("LOSTCTX_DIRECT_HOSTS", "")
+    direct_hosts = {h.strip().lower() for h in direct_raw.split(",") if h.strip()}
+    return bool(host and host in direct_hosts)
+
 
 # Default provider endpoints & model specs aligned with configs/models.yaml
 MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "gpt-6-luna": {
+        "provider": "openai",
+        "api_model": "gpt-6-luna",
+        "api_model_env": "GPT_6_LUNA_MODEL",
+        "api_base_env": "OPENAI_BASE_URL",
+        "api_base_fallback_env": "OPENAI_API_BASE",
+        "default_base": OPENAI_API_BASE,
+        "api_key_env": "OPENAI_API_KEY",
+        "temperature": 0.0,
+    },
+    "claude-haiku-5.5": {
+        "provider": "anthropic",
+        "api_model": "claude-haiku-5.5",
+        "api_model_env": "CLAUDE_HAIKU_MODEL",
+        "api_base_env": "ANTHROPIC_BASE_URL",
+        "api_base_fallback_env": "ANTHROPIC_OPENAI_BASE_URL",
+        "default_base": ANTHROPIC_OPENAI_BASE,
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "temperature": 0.0,
+    },
+    "claude-sonnet-5.5": {
+        "provider": "anthropic",
+        "api_model": "claude-sonnet-5.5",
+        "api_model_env": "CLAUDE_SONNET_MODEL",
+        "api_base_env": "ANTHROPIC_BASE_URL",
+        "api_base_fallback_env": "ANTHROPIC_OPENAI_BASE_URL",
+        "default_base": ANTHROPIC_OPENAI_BASE,
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "temperature": 0.0,
+    },
     "deepseek-flash": {
         "provider": "deepseek",
         "api_model": "deepseek-flash",
@@ -79,6 +135,9 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
 
 
 MODEL_ALIASES: dict[str, str] = {
+    "openai/gpt-6-luna": "gpt-6-luna",
+    "anthropic/claude-haiku-5.5": "claude-haiku-5.5",
+    "anthropic/claude-sonnet-5.5": "claude-sonnet-5.5",
     "qwen3-14b-fp8": "qwen3-14b",
     "qwen/qwen3-14b": "qwen3-14b",
     "qwen/qwen3-14b-fp8": "qwen3-14b",
@@ -112,17 +171,34 @@ def load_dotenv_file(dotenv_path: Path) -> None:
             os.environ[key] = val
 
 
-def probe_vllm_models(base_url: str | None = None, timeout: float = 4.0) -> list[str]:
-    """Return served model IDs from a local/tunneled vLLM OpenAI server, or [] if unreachable."""
-    url = (base_url or os.environ.get("VLLM_BASE_URL") or "http://127.0.0.1:8000/v1").rstrip("/") + "/models"
+def probe_openai_compat_models(
+    base_url: str,
+    api_key: str | None = None,
+    timeout: float = 8.0,
+) -> list[str]:
+    """Return served model IDs from an OpenAI-compatible /v1/models endpoint, or [] if unreachable."""
+    norm_base = _normalize_openai_compat_base(base_url)
+    if not norm_base:
+        return []
+    url = norm_base + "/models"
+    headers: dict[str, str] = {}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    use_env_proxy = not _should_bypass_env_proxy(norm_base)
     try:
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
-            resp = client.get(url)
+        with httpx.Client(timeout=timeout, trust_env=use_env_proxy) as client:
+            resp = client.get(url, headers=headers)
             resp.raise_for_status()
             data = resp.json()
             return [str(m.get("id")) for m in (data.get("data") or []) if m.get("id")]
     except Exception:
         return []
+
+
+def probe_vllm_models(base_url: str | None = None, timeout: float = 4.0) -> list[str]:
+    """Return served model IDs from a local/tunneled vLLM OpenAI server, or [] if unreachable."""
+    raw = base_url or os.environ.get("VLLM_BASE_URL") or "http://127.0.0.1:8000/v1"
+    return probe_openai_compat_models(raw, timeout=timeout)
 
 
 def _to_openai_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -181,7 +257,7 @@ def make_openai_compat_backend(
     api_model: str | None = None,
     api_key: str | None = None,
     timeout: float = 90.0,
-    max_retries: int = 3,
+    max_retries: int = 5,
     allow_deepseek_peak: bool = False,
 ) -> Callable[..., dict[str, Any]]:
     """Build a reusable OpenAI-compatible HTTP callable compatible with `LLMClient(client_fn=...)`."""
@@ -191,8 +267,20 @@ def make_openai_compat_backend(
         raise ValueError(f"Unsupported live model key: {model_key!r}. Known: {sorted(MODEL_SPECS)}")
 
     provider = spec["provider"]
-    eff_base = (api_base or os.environ.get(spec["api_base_env"]) or spec["default_base"]).rstrip("/")
-    eff_model = api_model or spec["api_model"]
+    fallback_env = spec.get("api_base_fallback_env")
+    raw_base = (
+        api_base
+        or os.environ.get(spec["api_base_env"], "").strip()
+        or (os.environ.get(str(fallback_env), "").strip() if fallback_env else "")
+        or spec["default_base"]
+    )
+    eff_base = _normalize_openai_compat_base(raw_base)
+    model_env = spec.get("api_model_env")
+    eff_model = (
+        api_model
+        or (os.environ.get(str(model_env), "").strip() if model_env else "")
+        or spec["api_model"]
+    )
     eff_key = api_key or os.environ.get(spec["api_key_env"], "").strip()
     if provider != "vllm" and not eff_key:
         raise RuntimeError(f"Environment variable {spec['api_key_env']} is required for {norm_key}.")
@@ -206,12 +294,8 @@ def make_openai_compat_backend(
         )
 
     url = eff_base + "/chat/completions"
-    # Bypass system HTTP proxies for local loopback vLLM tunnels
-    use_env_proxy = not (
-        eff_base.startswith("http://127.0.0.1")
-        or eff_base.startswith("http://localhost")
-        or eff_base.startswith("http://[::1]")
-    )
+    # Bypass system HTTP proxies for local loopback vLLM tunnels and hosts listed in LOSTCTX_DIRECT_HOSTS.
+    use_env_proxy = not _should_bypass_env_proxy(eff_base)
     # Reuse a persistent HTTP connection pool (Keep-Alive) to avoid per-call TCP/SSH handshake churn.
     try:
         pooled_client = httpx.Client(
@@ -271,11 +355,29 @@ def make_openai_compat_backend(
             "Authorization": f"Bearer {eff_key}",
             "Content-Type": "application/json",
         }
+
+        class _TransientHTTPError(Exception):
+            def __init__(self, msg: str, retry_after: float | None = None) -> None:
+                super().__init__(msg)
+                self.retry_after = retry_after
+
         last_exc: Exception | None = None
         for attempt in range(max_retries):
             try:
                 t_http0 = time.perf_counter()
                 resp = pooled_client.post(url, headers=headers, json=payload)
+                if resp.status_code in {429, 500, 502, 503, 504}:
+                    ra_raw = resp.headers.get("Retry-After")
+                    ra_sec: float | None = None
+                    if ra_raw:
+                        try:
+                            ra_sec = min(30.0, max(0.5, float(ra_raw)))
+                        except ValueError:
+                            ra_sec = None
+                    raise _TransientHTTPError(
+                        f"HTTP {resp.status_code} from {eff_base} ({eff_model}): {resp.text[:500]}",
+                        retry_after=ra_sec,
+                    )
                 if resp.status_code >= 400:
                     raise RuntimeError(
                         f"HTTP {resp.status_code} from {eff_base} ({eff_model}): {resp.text[:500]}"
@@ -311,6 +413,12 @@ def make_openai_compat_backend(
                 return data
             except (RuntimeError, ValueError):
                 raise
+            except _TransientHTTPError as exc:
+                last_exc = exc
+                if attempt + 1 >= max_retries:
+                    raise RuntimeError(str(exc)) from exc
+                delay = exc.retry_after if exc.retry_after is not None else min(30.0, 2.0 * (2**attempt))
+                time.sleep(delay)
             except Exception as exc:
                 last_exc = exc
                 if attempt + 1 >= max_retries:
@@ -331,21 +439,27 @@ def make_session2_live_runner(
     episode_meta: dict[str, Any],
     max_tokens: int = 768,
     peak: bool = False,
+    temperature: float | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> Callable[[list[dict[str, Any]], list[dict[str, Any]], int], RunnerTurn]:
     """Create a Session 2 runner callback wrapping `backend` with strict CostLedger accounting."""
     norm_key = resolve_model_spec_key(model_key)
     spec = MODEL_SPECS[norm_key]
+    eff_temp = spec["temperature"] if temperature is None else float(temperature)
 
     def _runner(messages: list[dict[str, Any]], tools: list[dict[str, Any]], step: int) -> RunnerTurn:
         episode_meta["tools_count"] = len(tools)
         ledger.check_call_allowed(norm_key)
         t_call0 = time.perf_counter()
-        resp = backend(
-            messages=messages,
-            tools=tools,
-            temperature=spec["temperature"],
-            max_tokens=max_tokens,
-        )
+        call_kwargs: dict[str, Any] = {
+            "messages": messages,
+            "tools": tools,
+            "temperature": eff_temp,
+            "max_tokens": max_tokens,
+        }
+        if extra_body:
+            call_kwargs["extra_body"] = extra_body
+        resp = backend(**call_kwargs)
         call_lat = float(
             resp.get("_lostctx_llm_latency_sec")
             if resp.get("_lostctx_llm_latency_sec") is not None

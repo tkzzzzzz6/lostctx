@@ -2,11 +2,12 @@
 study: S1_audit
 frozen_manifest: true
 seeds:
-  headline_en: 200  # Tier A 110 / Tier B 64 / Tier C 26
-  headline_zh: 40   # Tier A/B only
-  licensed_twins: 134  # 110 EN + 24 ZH
+  headline_en: 200  # Tier A 61 / Tier B 113 / Tier C 26 (pure native write_only_s1)
+  headline_zh: 40   # Tier A 8 / Tier B 32
+  licensed_twins: 134  # 110 EN (61A + 49B) + 24 ZH (8A + 16B)
   appendix_en: 40   # 20 scope + 20 evidential
-  total_dialogues: 414
+  stress_long_en: 24  # 80-100 turns across 4 days (long-horizon stress slice)
+  total_dialogues: 414  # core S1 matrix (438 incl. 24 stress_long_en)
 writers: [mem0, graphiti, langmem, memoryos, rolling, verbatim]
 backbones:
   api_full:

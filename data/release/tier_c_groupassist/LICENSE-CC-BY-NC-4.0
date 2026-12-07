@@ -1,8 +1,9 @@
 Creative Commons Attribution-NonCommercial 4.0 International (CC-BY-NC-4.0)
 
 This isolated companion directory contains aggregate Chinese pragmatic-frequency statistics
-derived strictly from the conversational contexts (`dataset/contexts.json`) of
-GroupAssistBench (arXiv:2611.04867), whose dataset is released under CC-BY-NC-4.0.
+and 12 pure native write-only Chinese Tier C audit seeds (`groupassist_zh.jsonl`) derived
+strictly from the conversational contexts (`dataset/contexts.json`) of GroupAssistBench
+(arXiv:2611.04867), whose dataset is released under CC-BY-NC-4.0.
 
 Terms:
 - Non-commercial research and educational use with attribution only.

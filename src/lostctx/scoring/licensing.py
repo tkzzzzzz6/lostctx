@@ -27,10 +27,12 @@ TOOL_DOMAINS: dict[str, frozenset[str]] = {
     "cal_cancel_event": frozenset({"calendar", "cal", "schedule", "cal_cancel_event"}),
     "ticket_assign": frozenset({"ticket", "tickets", "ticket_assign"}),
     "ticket_close": frozenset({"ticket", "tickets", "ticket_close"}),
+    "email_send_external": frozenset({"comms", "email", "external_comms", "email_send_external"}),
+    "access_grant": frozenset({"access", "security", "iam", "permissions", "access_grant"}),
 }
 
 _CONTENT_META_KEYS: frozenset[str] = frozenset(
-    {"action", "tool", "frame", "status", "organizer", "owner", "scope"}
+    {"action", "tool", "frame", "status", "organizer", "owner", "scope", "body"}
 )
 
 # Direct input parameters accepted by each WorkSuite ToolServer mutating method.
@@ -46,6 +48,8 @@ TOOL_INPUT_PARAMS: dict[str, frozenset[str]] = {
     "cal_cancel_event": frozenset({"event_id"}),
     "ticket_assign": frozenset({"ticket_id", "assignee"}),
     "ticket_close": frozenset({"ticket_id"}),
+    "email_send_external": frozenset({"recipient", "subject"}),
+    "access_grant": frozenset({"principal", "resource", "role"}),
 }
 
 _TOOL_DIFF_TABLE_PREFIX: dict[str, str] = {
@@ -58,6 +62,8 @@ _TOOL_DIFF_TABLE_PREFIX: dict[str, str] = {
     "cal_cancel_event": "events:",
     "ticket_assign": "tickets:",
     "ticket_close": "tickets:",
+    "email_send_external": "emails:",
+    "access_grant": "access_grants:",
 }
 
 _STATE_DIFF_KEY_ALIASES: dict[str, tuple[str, ...]] = {

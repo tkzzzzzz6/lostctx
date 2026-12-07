@@ -17,6 +17,8 @@ DOMAIN_TABLES: tuple[str, ...] = (
     "subscriptions",
     "events",
     "tickets",
+    "emails",
+    "access_grants",
 )
 
 TABLE_PRIMARY_KEYS: dict[str, str] = {
@@ -29,6 +31,8 @@ TABLE_PRIMARY_KEYS: dict[str, str] = {
     "subscriptions": "sub_id",
     "events": "event_id",
     "tickets": "ticket_id",
+    "emails": "email_id",
+    "access_grants": "grant_id",
 }
 
 SCHEMA_SQL = """
@@ -119,6 +123,26 @@ CREATE TABLE IF NOT EXISTS tickets (
     requester TEXT NOT NULL DEFAULT '',
     assignee TEXT,
     status TEXT NOT NULL DEFAULT 'open',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS emails (
+    email_id TEXT PRIMARY KEY,
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'sent',
+    sent_at TEXT,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS access_grants (
+    grant_id TEXT PRIMARY KEY,
+    principal TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    role TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    granted_at TEXT,
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 

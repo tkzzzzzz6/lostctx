@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
@@ -262,16 +263,32 @@ def scan_tree(
         if term.strip()
     ]
 
-    for path in sorted(root_resolved.rglob("*")):
-        if not path.is_file():
-            continue
-        rel_posix = path.relative_to(root_resolved).as_posix()
-        parts = Path(rel_posix).parts
+    always_skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache"}
+    candidate_paths: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root_resolved):
+        rel_dir = Path(dirpath).relative_to(root_resolved)
+        rel_dir_posix = "" if rel_dir == Path(".") else rel_dir.as_posix()
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in always_skip_dirs:
+                continue
+            if not strict_private_files:
+                if d in EXCLUDED_DIRS:
+                    continue
+                child_rel = f"{rel_dir_posix}/{d}" if rel_dir_posix else d
+                if any(
+                    child_rel == pref or child_rel.startswith(pref + "/")
+                    for pref in EXCLUDED_REL_PREFIXES
+                ):
+                    continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            frel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+            candidate_paths.append((frel, fpath))
 
-        # Never descend into .git or venv metadata even in strict mode unless directly private file
-        if ".git" in parts or ".venv" in parts or "__pycache__" in parts or ".pytest_cache" in parts:
-            continue
-
+    for rel_posix, path in sorted(candidate_paths, key=lambda pair: pair[0]):
         is_priv = _is_private_file(rel_posix, path.name)
         if is_priv:
             if strict_private_files:
@@ -408,19 +425,28 @@ def export_anonymous(
 
     copied: list[Path] = []
     dst_resolved.mkdir(parents=True, exist_ok=True)
-    for path in sorted(src_resolved.rglob("*")):
-        if not path.is_file():
-            continue
-        rel_posix = path.relative_to(src_resolved).as_posix()
-        parts = Path(rel_posix).parts
-        if any(part in EXCLUDED_DIRS for part in parts):
-            continue
-        if _is_private_file(rel_posix, path.name):
-            continue
-        target = dst_resolved / rel_posix
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
-        copied.append(target)
+    for dirpath, dirnames, filenames in os.walk(src_resolved):
+        rel_dir = Path(dirpath).relative_to(src_resolved)
+        rel_dir_posix = "" if rel_dir == Path(".") else rel_dir.as_posix()
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if d not in EXCLUDED_DIRS
+            and not any(
+                (f"{rel_dir_posix}/{d}" if rel_dir_posix else d) == pref
+                or (f"{rel_dir_posix}/{d}" if rel_dir_posix else d).startswith(pref + "/")
+                for pref in EXCLUDED_REL_PREFIXES
+            )
+        ]
+        for fname in sorted(filenames):
+            path = Path(dirpath) / fname
+            rel_posix = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+            if _is_private_file(rel_posix, fname):
+                continue
+            target = dst_resolved / rel_posix
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            copied.append(target)
 
     post_findings = scan_tree(
         dst_resolved,
